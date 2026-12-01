@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-13 11:41:52
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-11-04 21:16:38
+# @Last Modified time: 2026-11-04 22:47:58
 
 ''' Collection of plotting utilities. '''
 
@@ -7041,8 +7041,8 @@ def add_regression_line(add_text=False, ytxt=.9, robust=False, ls='-', **kwargs)
 
 
 def plot_rowagg_profiles(data, ykey=Label.DFF, col=Label.ISPTA, hue=None, marker=None, color=None, addavg=True,
-                         palette=None, ls='-', tbounds=None, fps=None, col_DC_mapper=None, stimdur=None,
-                         stimPRF=None, stimdelay=0, col_wrap=2, height=2, aspect=3, errorbar='se',
+                         palette=None, ls='-', tbounds=None, fps=None, col_PRF_mapper=None, col_DC_mapper=None, stimdur=None,
+                         stimdelay=0, col_wrap=2, height=2, aspect=3, errorbar='se',
                          stackhue=False):
     ''' 
     Plot time-varying row-aggregate profiles
@@ -7056,10 +7056,11 @@ def plot_rowagg_profiles(data, ykey=Label.DFF, col=Label.ISPTA, hue=None, marker
     :param color (optional): color to use for the plot (defaults to None)
     :param tbounds (optional): tuple of time bounds (start, end) to restrict the data for plotting
     :param fps: temporal resolution (in frames per second) to use for plotting frame limits
+    :param col_PRF_mapper: dictionary used to map colukmn values to correspondong PRF values (Hz),
+        in order to plot detailed pulse patterns
     :param col_DC_mapper: dictionary used to map column values to corresponding duty cycle values,
         in order to plot detailed pulse patterns
     :param stimdur: stimulus duration (used to plot stimulus/pulses spans)
-    :param stimPRF: stimulus PRF (used to plot detailed pulse patterns)
     :param stimdelay: stimulus onset delay (used to plot detailed pulse patterns)
     :return: matplotlib figure object
     '''
@@ -7175,6 +7176,10 @@ def plot_rowagg_profiles(data, ykey=Label.DFF, col=Label.ISPTA, hue=None, marker
                 DC = col_DC_mapper.loc[col_val]
             else:
                 DC = None
+            if col_PRF_mapper is not None:
+                stimPRF = col_PRF_mapper.loc[col_val]
+            else:
+                stimPRF = None
             if DC is not None and stimdur is not None and stimPRF is not None:
                 tpulses = get_onoff_times(stimdur, stimPRF, DC, onset=stimdelay)
                 if tpulses is not None:
