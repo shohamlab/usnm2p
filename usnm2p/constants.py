@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-13 11:13:26
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-10-02 15:00:04
+# @Last Modified time: 2026-12-02 15:35:38
 
 ''' Collection of constants used throughout the code base. '''
 
@@ -44,6 +44,7 @@ class Label:
     # Acquisition
     FPS = 'fps'
     LPF = 'lpf'  # lines per frame
+    NPIXPERSEG = 'npix_per_seg'  # number of pixels per segment
     NPERTRIAL = 'trial_length'
     NTRIALS = 'ntrials'
     SUFFIX = 'suffix'
@@ -78,6 +79,7 @@ class Label:
     FRAME = 'frame'
     COL = 'col'
     ROW = 'row'
+    SEGMENT = 'segment'  # group of consecutive pixels along the scan path (in acquisition order)
     SAMPLE = 'sample'
     FRAMEROW = 'frame row'
     STIMFRAME = 'stimulus frame'
@@ -233,7 +235,7 @@ class DataRoot:
     RAW_BRUKER = 'raw_bruker'
     RAW_BERGAMO = 'raw_bergamo'
     STACKED = 'stacked'
-    ROWAVG = 'rowavg'
+    SEGAVG = 'segavg'
     PULSEDIP = 'pulsedip'
     RESAMPLED = 'resampled'
     SPLIT = 'split'

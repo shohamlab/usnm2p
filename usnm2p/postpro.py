@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-15 10:13:54
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-10-08 20:35:14
+# @Last Modified time: 2026-12-02 15:58:17
 
 ''' Collection of utilities to process fluorescence signals outputed by suite2p. '''
 
@@ -73,7 +73,47 @@ def ravel_first_two_dims(arr):
     return arr.reshape(new_shape)
 
 
-def extract_fluorescence_profile(F, qbase=None, avgkey=None, relchange=False, zscore=False, serialize=False, nsplit=None):
+def bin_along_scan_path(F, npix, bidir=False):
+    '''
+    Average a fluorescence stack by groups of consecutive pixels along the raster scanning path.
+
+    Groups are formed within each scan line (never across line boundaries), since
+    consecutive lines are separated by a flyback (unidirectional) or turnaround (bidirectional)
+    period during which no samples are acquired.
+
+    :param F: 3D (nframes, nrows, ncols) fluorescence stack, stored in spatial orientation
+    :param npix: number of consecutive pixels per group
+    :param bidir: whether scanning is bidirectional (e.g. resonant-galvo), in which case
+        odd lines are acquired right-to-left. Otherwise (e.g. galvo-galvo), all lines are
+        acquired left-to-right.
+    :return: 3D (nframes, nrows, ngroups) array of group-averaged fluorescence, where the last
+        two axes are ordered in acquisition (temporal) order, such that raveling them yields a
+        chronologically ordered sequence.
+    '''
+    nframes, nrows, ncols = F.shape
+    if npix < 1 or npix > ncols:
+        raise ValueError(f'invalid number of pixels per group ({npix}) for {ncols}-pixels lines')
+
+    # For bidirectional scanning, flip odd lines so that columns follow acquisition order
+    # (acquisition software stores lines in spatial orientation, i.e. already "un-flipped")
+    if bidir:
+        logger.info('reordering odd lines to match bidirectional scanning path')
+        F = F.copy()
+        F[:, 1::2, :] = F[:, 1::2, ::-1]
+
+    # Discard trailing pixels of each line (in acquisition order) that do not fill a complete group
+    ngroups, nrem = divmod(ncols, npix)
+    if nrem > 0:
+        logger.warning(
+            f'{ncols} pixels per line not divisible by {npix} -> discarding last {nrem} pixels of each line')
+        F = F[:, :, :ngroups * npix]
+
+    # Average across consecutive pixels within each group
+    logger.info(f'averaging fluorescence across groups of {npix} consecutive pixels along scan path')
+    return F.reshape(nframes, nrows, ngroups, npix).mean(axis=-1)
+
+
+def extract_fluorescence_profile(F, qbase=None, avgkey=None, npix=None, bidir=False, relchange=False, zscore=False, serialize=False, nsplit=None):
     '''
     Extract fluorescence profile (either absolute or relative change) from a stack,
     by averaging across a specific dimension.
@@ -81,17 +121,26 @@ def extract_fluorescence_profile(F, qbase=None, avgkey=None, relchange=False, zs
     :param F: 3D (single channel) or 4D (multi-channel) fluorescence stack
     :param qbase (optional): quantile for baseline extraction, if change or relative change is required
     :param avgkey (optional): key specifying dimension to average across, if any. One of:
-        - None: no aggregation, stack is fully expanded into 1D vector
+        - None: no aggregation
         - 'frame': average across entire frame
         - 'row': average across column for each frame row
+        - 'segment': average across segments of `npix` consecutive pixels along the scan path,
+            yielding a (nframes, nsegments) profile with segments in acquisition order 
+            (row-averaging being the special case npix = ncols)
+    :param npix (optional): number of consecutive pixels per segment (required if avgkey='segment')
+    :param bidir (optional): whether raster scanning is bidirectional (e.g. resonant-galvo) or
+        unidirectional (e.g. galvo-galvo). Determines the temporal ordering of pixels within
+        odd lines, used for 'segment' averaging and for pixel-level serialization (defaults to False)
     :param relchange (optional): whether to compute relative change in fluorescence (only when qbase is provided, defaults to False)
-    :param serialize (optional): whether to serialize data if not already frame-averaged (defaults to False)
+    :param serialize (optional): whether to serialize data, if not already frame-averaged (defaults to False)
     :param nsplit (optional): number of segments to split the output profile into
     :return: 1D (if linear) or 2D (if split) frame-average or row-average fluoresence profile
     '''
     # Check valididty of averaging key
-    if avgkey is not None and avgkey not in ('frame', 'row'):
+    if avgkey is not None and avgkey not in ('frame', 'row', 'segment'):
         raise ValueError(f'cannot compute "{avgkey}"-average')
+    if avgkey == 'segment' and npix is None:
+        raise ValueError('"npix" must be provided for "segment" averaging')
 
     # Check input dimensionality
     nd = F.ndim
@@ -101,27 +150,43 @@ def extract_fluorescence_profile(F, qbase=None, avgkey=None, relchange=False, zs
     # If multi-channel, run independently on each channel
     if nd == 4:
         return np.array([extract_fluorescence_profile(
-            x, qbase=qbase, avgkey=avgkey, relchange=relchange, zscore=zscore, serialize=serialize, nsplit=nsplit) for x in F])
+            x, qbase=qbase, avgkey=avgkey, npix=npix, bidir=bidir,
+            relchange=relchange, zscore=zscore, serialize=serialize, nsplit=nsplit) for x in F])
 
-    # Determine average axi(e)s, if any
-    if avgkey is not None:
-        avgax = {'frame': (1, 2), 'row': 2}
+    # Segment averaging along scan path: flatten (row, segment) dimensions into a single
+    # segment dimension, in acquisition order
+    if avgkey == 'segment':
+        F = bin_along_scan_path(F, npix, bidir=bidir)
+        F = F.reshape(F.shape[0], -1)
+
+    # No aggregation + bidirectional scanning: reorder odd lines to acquisition order,
+    # so that pixel-level serialization yields a chronologically ordered sequence
+    elif avgkey is None and bidir and serialize:
+        F = bin_along_scan_path(F, 1, bidir=True)
+
+    # Average across specified axi(e)s, if any
+    elif avgkey is not None:
+
+        # Select averaging axis dimensions based on proivided key
+        avgax = {
+            'frame': (1, 2),  # frame-average: average across row and column axes
+            'row': 2  # row-average: average across column axis
+        }[avgkey]
 
         # Average across relevant axes to get temporal profile(s)
         logger.info(f'extracting {avgkey}-average profile')
-        F = np.mean(F, axis=avgax[avgkey])
+        F = np.mean(F, axis=avgax)
 
     # If baseline quantile is provided, compute pixel-wise baseline fluorescence
     if qbase is not None:
-        logger.info('computing element-wise F0')
         F0 = np.quantile(F, qbase, axis=0)
         # If specified, compute relative change in fluorescence
         if relchange:
-            logger.info('computing element-wise dFF profiles')
+            logger.debug('computing element-wise dFF profiles')
             F = (F - F0) / F0
         # Otherwise, compute absolute changes in fluorescence
         else:
-            logger.info('computing element-wise (F - F0) profiles')
+            logger.debug('computing element-wise (F - F0) profiles')
             F = F - F0
 
     # If specified, zscore the fluorescence profile
@@ -131,52 +196,58 @@ def extract_fluorescence_profile(F, qbase=None, avgkey=None, relchange=False, zs
 
     # If requested, serialize to convert to single time-varying profile
     if serialize and F.ndim > 1:
-        logger.info(f'serializing across {F.shape[1:]} {avgkey if avgkey is not None else "pixel"}s to yield single time-varying vector')
+        logger.debug(f'serializing across {F.shape[1:]} {avgkey if avgkey is not None else "pixel"}s to yield single time-varying vector')
         F = F.ravel()
 
     # If nsplit provided, apply
     if nsplit is not None:
-        logger.info('splitting across first dimension')
+        logger.debug('splitting across first dimension')
         F = split_first_dim(F, nsplit)
     
     # Return profile
     return F
 
 
-def process_intraframe_fluorescence(y, fidx, fps, npre=3, detrend=False, wroll=None, verbose=True):
+def process_intraframe_fluorescence(y, fidx, fps, npre=3, detrend=False, wroll=None, subkey=None, verbose=True):
     '''
     Process intraframe fluorescence signal.
 
-    :param y: multi-indexed (*:, frame, row) series containing fluorescence data
+    :param y: multi-indexed (*:, frame, segment) series containing fluorescence data. A (*, frame, row)
+        index is also accepted (row-averaging being the special case of 1 segment per line).
     :param fidx: FrameIndexer object
     :param fps: frame sampling frequency (frame per second)
     :param npre: number of pre-stimulus frames to average from to get predictive
         scanning-induced intraframe variation profile
     :param detrend: boolean stating whether or not to remove the slow physiological baseline by linearly detrending
-        between the last row of each frame.
+        between the last sample of each frame.
     :param wroll: size of rolling window (in seconds) for "rolling max" computation. If none, no baseline smoothing is applied.
+    :param subkey: name of the intra-frame sample index level (inferred from index if None)
     :param verbose: whether to log different process steps
     :return: pandas dataframe with pulse-evoked dips
     '''
-    # Check that data contains frame and row indexes
+    # Check that data contains frame and intra-frame sample indexes
     idxdims = y.index.names
-    for k in [Label.FRAME, Label.ROW]:
-        if k not in idxdims:
-            raise ValueError(f'"{k}" dimension not found in data index')
+    if Label.FRAME not in idxdims:
+        raise ValueError(f'"{Label.FRAME}" dimension not found in data index')
+    if subkey is None:
+        subkey = get_subframe_key(y.index)
     
     # If data contains extra dims, call function recursively for each extra dims group
-    extradims = [k for k in idxdims if k not in [Label.FRAME, Label.ROW]]
+    extradims = [k for k in idxdims if k not in [Label.FRAME, subkey]]
     if extradims:
         logger.info(f'processing intraframe fluorescence signal across {extradims} combinations')
         yout = (y
             .groupby(extradims)
             .apply(lambda yy: process_intraframe_fluorescence(
-                yy.droplevel(extradims), fidx, fps, npre=npre, wroll=wroll, 
-                verbose=False))
+                yy.droplevel(extradims), fidx, fps, npre=npre, detrend=detrend, wroll=wroll,
+                subkey=subkey, verbose=False))
         )
         if isinstance(yout, pd.DataFrame):
-            yout = yout.stack(level=[Label.FRAME, Label.ROW])
+            yout = yout.stack(level=[Label.FRAME, subkey])
         return yout
+
+    # Ensure (frame, sample) level ordering and sorting
+    y = y.reorder_levels([Label.FRAME, subkey]).sort_index()
 
     # Store series name, and temporarily replace it
     name = y.name
@@ -185,17 +256,18 @@ def process_intraframe_fluorescence(y, fidx, fps, npre=3, detrend=False, wroll=N
     # Subtract pre-stimulus baseline level
     y = y - y.loc[:fidx.iref].median()
 
-    # Extract number of rows per frame
-    lpf = y.index.get_level_values(Label.ROW).max() + 1
+    # Extract intra-frame sample index, and number of samples per frame
+    isub = y.index.get_level_values(subkey).values
+    nsub = isub.max() + 1
 
     # If frame-rate detrending is requested 
     if detrend:
-        # Interpolate values between the last row of each frame to extract "physiological response trend"
+        # Interpolate values between the last sample of each frame to extract "physiological response trend"
         if verbose:
             logger.info('interpolating slow physiological response trend')
         yresp = y.copy()
-        yresp.loc[pd.IndexSlice[:, :lpf - 1]] = np.nan
-        yresp.loc[pd.IndexSlice[0, 0]] = y.loc[pd.IndexSlice[0, 0]]
+        yresp[isub != nsub - 1] = np.nan
+        yresp.iloc[0] = y.iloc[0]
         yresp = yresp.interpolate(method='linear')
 
         # Subtract interpolated response trend from original profile
@@ -206,7 +278,7 @@ def process_intraframe_fluorescence(y, fidx, fps, npre=3, detrend=False, wroll=N
     # Compute average intra-frame variation (scanning artifact) profile from n preceding frames
     if verbose:
         logger.info(f'computing average scanning-induced intra-frame variation profile from {npre} baseline frames')
-    ypreavg = y.loc[pd.IndexSlice[fidx.iref - npre:fidx.iref - 1]].groupby(Label.ROW).mean()
+    ypreavg = y.loc[pd.IndexSlice[fidx.iref - npre:fidx.iref - 1]].groupby(subkey).mean()
 
     # Expand average profile across frames, and subtract
     if verbose:
@@ -219,7 +291,7 @@ def process_intraframe_fluorescence(y, fidx, fps, npre=3, detrend=False, wroll=N
     if wroll is not None:
         if verbose:
             logger.info('applying frame-by-frame rolling filter to extract remaining intra-frame LF baseline')
-        w = int(np.round(wroll * fps * lpf))  # Rolling window size (in frames)
+        w = int(np.round(wroll * fps * nsub))  # Rolling window size (in samples)
         if w % 2 == 0:  # Ensure odd window size
             w += 1
         ybaseline = (y
@@ -256,89 +328,286 @@ def interp_over_smooth_pulse_relative_time(y, npts=50):
     )
 
 
-def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., verbose=True, name=None):
+def get_segment_times(dims, dwell_time, line_period, npix, bidir=False):
     '''
-    Split continous fluorescence profile by pulse 
+    Compute acquisition time of each scan segment (i.e. group of npix consecutive pixels
+    along the scan path), relative to frame onset, taken as the mean acquisition time of
+    its constituent pixels.
 
-    :param y: (:, frame, row) indexed series containing fluorescence data
+    :param dims: 2D frame dimensions (nrows, ncols), in pixels
+    :param dwell_time: pixel dwell time (s)
+    :param line_period: time between the onsets of consecutive scan lines (s)
+    :param npix: number of consecutive pixels per segment (npix = ncols for row segments)
+    :param bidir (optional): whether raster scanning is bidirectional (defaults to False)
+    :return: segment-indexed series of segment acquisition times (s), with segments
+        in acquisition order (consistent with extract_fluorescence_profile(avgkey='segment'))
+    '''
+    tscan = get_scan_time_vector(dims, dwell_time, line_period, bidir=bidir)
+    tseg = bin_along_scan_path(tscan[None], npix, bidir=bidir)[0].ravel()
+    return pd.Series(tseg, index=pd.Index(np.arange(tseg.size), name=Label.SEGMENT), name=Label.TIME)
+
+
+def get_row_times(dims, dwell_time, line_period):
+    '''
+    Compute acquisition time of each scan line, relative to frame onset, taken as the
+    center of the line's active (i.e. pixel acquisition) window.
+
+    :param dims: 2D frame dimensions (nrows, ncols), in pixels
+    :param dwell_time: pixel dwell time (s)
+    :param line_period: time between the onsets of consecutive scan lines (s)
+    :return: segment-indexed series of line acquisition times (s), where each segment is a row
+    '''
+    return get_segment_times(dims, dwell_time, line_period, npix=dims[1])
+
+
+def segment_to_pixel_coords(isegment, ncols, npix, bidir=False):
+    '''
+    Map segment indexes (in acquisition order) back to their spatial location in the frame.
+
+    :param isegment: segment index (scalar or array)
+    :param ncols: number of pixels per line
+    :param npix: number of consecutive pixels per segment
+    :param bidir (optional): whether raster scanning is bidirectional (defaults to False)
+    :return: 3-tuple with row index, and first and last (inclusive) column indexes of
+        each segment, in spatial orientation (i.e. matching stored frames)
+    '''
+    nseg_per_row = ncols // npix
+    isegment = np.asarray(isegment)
+    irow, iseg_in_row = np.divmod(isegment, nseg_per_row)
+    # Column bounds in acquisition order
+    colstart, colend = iseg_in_row * npix, iseg_in_row * npix + npix - 1
+    # For bidirectional scanning, convert odd lines to spatial orientation
+    if bidir:
+        isodd = irow % 2 == 1
+        colstart, colend = (
+            np.where(isodd, ncols - 1 - colend, colstart),
+            np.where(isodd, ncols - 1 - colstart, colend))
+    return irow, colstart, colend
+
+
+def get_subframe_key(index):
+    '''
+    Identify the intra-frame sample dimension of a fluorescence data index.
+
+    :param index: pandas (multi-)index
+    :return: name of intra-frame sample level (segment, or row for legacy row-averaged data)
+    '''
+    for k in [Label.SEGMENT, Label.ROW]:
+        if k in index.names:
+            return k
+    raise ValueError(f'no intra-frame sample dimension ({Label.SEGMENT} or {Label.ROW}) found in data index')
+
+
+def get_sample_times(index, fidx, fps, tsub=None, subkey=None, verbose=True):
+    '''
+    Compute acquisition time of each sample of an intra-frame fluorescence profile,
+    relative to the onset of the stimulus frame.
+
+    :param index: (*, frame, subkey) pandas multi-index
+    :param fidx: FrameIndexer object
+    :param fps: frame sampling frequency (frames per second)
+    :param tsub (optional): acquisition time of intra-frame samples, relative to frame onset (s),
+        as a series indexed by subkey, or an array indexed by subkey value. If None, samples are
+        assumed to be uniformly distributed across the frame period, and are timed at the center
+        of their acquisition window (inaccurate in the presence of line/frame flyback).
+    :param subkey (optional): name of intra-frame sample level. If None, inferred from index.
+    :param verbose (optional): whether to warn about uniform timing assumption (defaults to True)
+    :return: array of sample times (s)
+    '''
+    if subkey is None:
+        subkey = get_subframe_key(index)
+    iframe = index.get_level_values(Label.FRAME).values
+    isub = index.get_level_values(subkey).values
+    if tsub is None:
+        if verbose:
+            logger.warning('no intra-frame time vector provided -> assuming uniform sample timing across frame')
+        nsub = isub.max() + 1
+        tsubvals = (isub + 0.5) / (fps * nsub)
+    else:
+        if not isinstance(tsub, pd.Series):
+            tsub = pd.Series(np.asarray(tsub), index=pd.Index(np.arange(len(tsub)), name=subkey))
+        tsubvals = tsub.reindex(isub).values
+        if np.isnan(tsubvals).any():
+            raise ValueError('intra-frame time vector does not cover all intra-frame indexes in data')
+    return (iframe - fidx.iref) / fps + tsubvals
+
+
+def _resolve_group_param(param, gdict, pname):
+    '''
+    Resolve value of a (potentially group-specific) parameter for a given group.
+
+    :param param: scalar, or series indexed by one of the grouping dimensions
+    :param gdict: dictionary of {dimension: value} for the current group
+    :param pname: parameter name (for error messages)
+    :return: scalar parameter value for the current group
+    '''
+    if not isinstance(param, pd.Series):
+        return param
+    key = param.index.name
+    if key not in gdict:
+        raise ValueError(
+            f'{pname} series index ("{key}") does not match any of the grouping dimensions {list(gdict.keys())}')
+    return param.loc[gdict[key]]
+
+
+def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=None, tsub=None,
+                   verbose=True, name=None):
+    '''
+    Split continous fluorescence profile by pulse.
+
+    Each sample is assigned to the pulse whose pre-onset-extended repetition interval contains it,
+    i.e. sample at time t (w.r.t. stimulus onset) is assigned to pulse k if
+        k * PRI - tpre <= t < (k + 1) * PRI - tpre
+    such that each pulse window contains pre-pulse baseline samples (negative pulse-relative times),
+    pulse-evoked samples and post-pulse recovery samples. This relies on pulses being shorter than
+    the pulse repetition interval (PRI), i.e. on the last samples of each PRI being "stim-off".
+
+    :param y: (*, frame, subkey) indexed series containing fluorescence data
     :param fidx: FrameIndexer object
     :param fps: frame sampling frequency (frames per second)
     :param dur: stimulus duration (s)
-    :param PRF: stimulus PRF (Hz)
-    :param onset: stimulus onset (s)
+    :param PRF: stimulus PRF (Hz). Either a scalar, or a series indexed by one of the
+        extra (i.e. non frame/subframe) index dimensions of y (e.g. a run-indexed PRF mapper)
+    :param onset: stimulus onset w.r.t. stimulus frame onset (s). Either a scalar, a series indexed
+        by one of the extra index dimensions of y, or "auto" to use dataset-specific trigger delays
+    :param DC (optional): stimulus duty cycle (%). Either a scalar, or a series indexed by one of the
+        extra index dimensions of y. Only used to check that pre-pulse baseline samples fall within
+        the "stim-off" phase of the preceding PRI.
+    :param tpre (optional): pre-pulse window duration (s) used to assign baseline samples to each pulse.
+        Either a scalar, or a series indexed by one of the extra index dimensions of y. If None,
+        it is set to the maximal interval between consecutive samples (including line/frame flyback),
+        which guarantees at least one pre-pulse baseline sample per pulse.
+    :param subkey (optional): name of index level identifying intra-frame samples. If None, 
+        inferred from data index (segment, or row for legacy row-averaged data)
+    :param tsub (optional): acquisition time of intra-frame samples, relative to frame onset (s),
+        as a series indexed by subkey, or an array indexed by subkey value (see get_segment_times).
+        If None, samples are assumed to be uniformly distributed across the frame period
+        (inaccurate in the presence of line/frame flyback).
     :param verbose: whether to log process (default to True, unless in recursive call)
     :param name (optional): name to give to procesed fluorescence data. If None, the original name is used
-    :return: (:, pulse, row) indexed dataframe with 2 columns:
-        fluorescence data and relative tim w.r.t. pulse onset
+    :return: (*, pulse, pulse-relative time) indexed series of max-rectified fluorescence data,
+        with negative pulse-relative times corresponding to pre-pulse baseline samples
     '''
-    # Check that data contains frame and row indexes
-    idxdims = y.index.names
-    for k in [Label.FRAME, Label.ROW]:
+    # Check that data contains frame and intra-frame sample indexes
+    if subkey is None:
+        subkey = get_subframe_key(y.index)
+    idxdims = list(y.index.names)
+    for k in [Label.FRAME, subkey]:
         if k not in idxdims:
             raise ValueError(f'"{k}" dimension not found in data index')
-    
+
     # If data contains extra dims, call function recursively for each extra dims group
-    extradims = [k for k in idxdims if k not in [Label.FRAME, Label.ROW]]
+    extradims = [k for k in idxdims if k not in [Label.FRAME, subkey]]
     if extradims:
         logger.info(f'splitting fluorescence signal by pulse across {extradims} combinations')
-        name = y.name
-        # If "auto" onset extraction requested, set up appropriate function
-        if onset == 'auto':
-            if Label.DATASET not in extradims:
-                raise ValueError('automatic onset extraction only works on dataset-indexed inputs')
-            idataset = extradims.index(Label.DATASET)
-            def onset_func(gkey):
-                return DATASET_STIM_TRIG_DELAY.get(gkey[idataset], DEFAULT_STIM_TRIG_DELAY)
-        # Otherwise, set up generic placeholder
-        else:
-            def onset_func(_):
-                return onset
-        # Apply function recursively and return
-        return (y
-            .groupby(extradims)
-            .apply(lambda yy: split_by_pulse(
-                yy.droplevel(extradims), fidx, fps, dur, PRF, onset=onset_func(yy.name), 
-                verbose=False, name=name))
-        )
+        name = y.name if name is None else name
+        if tsub is None:
+            logger.warning('no intra-frame time vector provided -> assuming uniform sample timing across frame')
 
-    # Extract number of rows per frame and row sampling frequency and time step
-    lpf = y.index.get_level_values(Label.ROW).max() + 1
-    fs = fps * lpf
-    dt = 1 / fs
+        def split_group(yy):
+            gkey = yy.name if isinstance(yy.name, tuple) else (yy.name,)
+            gdict = dict(zip(extradims, gkey))
+            if isinstance(onset, str) and onset == 'auto':
+                if Label.DATASET not in gdict:
+                    raise ValueError('automatic onset extraction only works on dataset-indexed inputs')
+                gonset = DATASET_STIM_TRIG_DELAY.get(gdict[Label.DATASET], DEFAULT_STIM_TRIG_DELAY)
+            else:
+                gonset = _resolve_group_param(onset, gdict, 'onset')
+            return split_by_pulse(
+                yy.droplevel(extradims), fidx, fps, dur,
+                _resolve_group_param(PRF, gdict, 'PRF'),
+                onset=gonset,
+                DC=_resolve_group_param(DC, gdict, 'DC'),
+                tpre=_resolve_group_param(tpre, gdict, 'tpre'),
+                subkey=subkey, tsub=tsub, verbose=False, name=name)
 
-    # Extract profile during stim window
-    tbounds = np.array([onset, onset + dur])
+        yout = y.groupby(extradims).apply(split_group)
+        _check_samples_per_pulse(yout)
+        return yout
+
+    # Check that parameters are scalars at this stage
+    for k, v in {'PRF': PRF, 'onset': onset, 'DC': DC, 'tpre': tpre}.items():
+        if isinstance(v, (pd.Series, str)):
+            raise ValueError(f'{k} must be resolved to a scalar for single-group inputs')
+
+    # Compute sample times relative to stimulus onset
+    tstim = get_sample_times(y.index, fidx, fps, tsub=tsub, subkey=subkey, verbose=verbose) - onset
+
+    # If not provided, set pre-pulse window to mean interval between consecutive samples
+    # around the stimulus window (including any line/frame flyback periods), which should guarantee
+    # at least one sample in the pre-pulse window of every pulse
+    T = 1 / PRF  # pulse repetition interval (s)
+    if tpre is None:
+        tsorted = np.unique(tstim[(tstim >= -T) & (tstim < dur)])
+        if tsorted.size < 2:
+            raise ValueError('not enough samples around stimulus window to define pre-pulse window')
+        tpre = np.diff(tsorted).mean()
+    if tpre >= T:
+        raise ValueError(
+            f'pre-pulse window ({tpre * 1e3:.3f} ms) must be shorter than pulse repetition interval ({T * 1e3:.3f} ms)')
+
+    # If duty cycle provided, check that pre-pulse window falls within stim-off phase of preceding PRI
+    if DC is not None:
+        toff = (1 - DC * 1e-2) * T  # stim-off duration within PRI (s)
+        if tpre > toff:
+            logger.warning(
+                f'pre-pulse window ({tpre * 1e3:.3f} ms) exceeds stim-off phase of PRI ({toff * 1e3:.3f} ms) '
+                f'at PRF = {PRF:.0f} Hz and DC = {DC:.0f}% -> some baseline samples may overlap with preceding pulse')
+
+    # Extract profile during stim window, extended backward by the pre-pulse window
+    tbounds = np.array([-tpre, dur - tpre])
     if verbose:
-        logger.info(f'extracting profile within [{tbounds[0]:.3f} - {tbounds[1]:.3f}] s stim window')
-    istart = int(np.ceil(onset * fs)) # start index = index following stim onset
-    n = int(np.floor(dur * fs)) # ensure consistent number of indexes 
-    ystim = y.loc[pd.IndexSlice[fidx.iref, istart:istart + n - 1]].droplevel(Label.FRAME)
+        logger.info(
+            f'extracting profile within [{onset + tbounds[0]:.4f} - {onset + tbounds[1]:.4f}] s window '
+            f'(stimulus window shifted by {tpre * 1e3:.3f} ms pre-pulse window)')
+    isstim = (tstim >= tbounds[0]) & (tstim < tbounds[1])
+    if not isstim.any():
+        raise ValueError('no samples found within stimulus window')
+    tstim = tstim[isstim]
 
-    # If name provided, rename series
-    if name is not None:
-        ystim = ystim.rename(name)
-    
-    # Extract series name, and cast as dataframe
-    name = ystim.name
-    df = ystim.to_frame()
-
-    # Compute pulse index and relative time w.r.t pulse onset
+    # Compute pulse index, and relative time w.r.t pulse onset (negative for pre-pulse baseline samples)
     if verbose:
         logger.info('computing pulse index and relative time w.r.t pulse onset')
-    tvec = np.arange(ystim.size) / fs + dt - onset % dt
-    df[Label.PULSE] = (tvec // (1 / PRF)).astype(int)
-    df[Label.PULSERELTIME] = ((tvec % (1 / PRF)) - 1 / fs) * 1e3  # ms
-
-    # Re-index bybpulse and rel time, and extract series of interest
-    y = df.reset_index().set_index([Label.PULSE, Label.PULSERELTIME])[name]
+    ipulse = np.floor((tstim + tpre) / T).astype(int)
+    y = pd.Series(
+        y.values[isstim],
+        index=pd.MultiIndex.from_arrays(
+            [ipulse, (tstim - ipulse * T) * 1e3],  # ms
+            names=[Label.PULSE, Label.PULSERELTIME]),
+        name=y.name if name is None else name
+    ).sort_index()
 
     # Max-rectify within-pulse profiles
     if verbose:
         logger.info('max-rectifying pulse profiles')
-    y = y.groupby(Label.PULSE).transform(lambda x: x- x.max())
+    y = y.groupby(Label.PULSE).transform(lambda x: x - x.max())
 
-    # Return dataframe
+    # Check temporal sampling of pulses
+    if verbose:
+        _check_samples_per_pulse(y)
+
+    # Return series
     return y
+
+
+def _check_samples_per_pulse(y, nmin=3):
+    '''
+    Warn if pulse-split profile contains too few samples per pulse to resolve within-pulse dynamics
+
+    :param y: (*, pulse, pulse-relative time) indexed series
+    :param nmin: minimum number of samples per pulse
+    '''
+    gby = [k for k in y.index.names if k != Label.PULSERELTIME]
+    nperpulse = y.groupby(gby).size()
+    if Label.RUN in gby:
+        nperpulse = nperpulse.groupby(Label.RUN).median()
+    else:
+        nperpulse = pd.Series([nperpulse.median()])
+    if (nperpulse < nmin).any():
+        details = '' if Label.RUN not in gby else f' (runs {nperpulse.index[nperpulse < nmin].tolist()})'
+        logger.warning(
+            f'median number of samples per pulse below {nmin}{details} -> '
+            'insufficient temporal resolution to resolve within-pulse dynamics')
 
 
 def get_onoff_times(dur, PRF, DC, onset=0):
@@ -374,23 +643,96 @@ def get_stim_envelope(tvec, tpulses):
     return y
 
 
-def get_stim_mask(dims, fps, tpulses):
+def get_scan_time_vector(dims, dwell_time, line_period, frame_period=None, nframes=None, bidir=False, centered=True, rtol=1e-9):
     '''
-    Construct mask of "stim-on" pixels on stimulus frame 
+    Compute acquisition time of each pixel in a raster-scanned frame (or stack of frames),
+    accounting for line and frame flyback periods during which no pixels are acquired.
+
+    Pixel times are computed as:
+        t = iframe * frame_period + irow * line_period + icol_scan * dwell_time
+    where icol_scan is the column index in acquisition order (i.e. reversed on odd lines
+    for bidirectional scanning). Each line is assumed to start acquiring at the onset of its
+    line period, with any remaining time (line_period - ncols * dwell_time) spent in flyback
+    (unidirectional) or turnaround (bidirectional).
+
+    .. note:: constant pixel dwell time is assumed, which holds for galvo-galvo scanning but
+        not for resonant scanning, where the sinusoidal mirror velocity yields non-uniform
+        pixel timing across the line.
+
+    :param dims: 2D frame dimensions (nrows, ncols), in pixels
+    :param dwell_time: pixel dwell time (s)
+    :param line_period: time between the onsets of consecutive scan lines (s)
+    :param frame_period (optional): time between the onsets of consecutive frames (s).
+        Required only if nframes is provided.
+    :param nframes (optional): number of frames. If provided, a 3D (nframes, nrows, ncols)
+        array is returned. Otherwise, a 2D (nrows, ncols) array of times relative to frame onset is returned.
+    :param bidir (optional): whether raster scanning is bidirectional (odd lines acquired
+        right-to-left) or unidirectional (all lines acquired left-to-right). Defaults to False.
+    :param centered (optional): whether to return the time at the center of each pixel's dwell
+        window (True, default) or at its onset (False)
+    :param rtol: relative tolerance for timing parameters check
+    :return: array of pixel acquisition times (s), in spatial orientation (i.e. matching stored frames)
+    '''
+    # Unpack frame dimensions
+    nrows, ncols = dims
+
+    # Check consistency of timing parameters (with small relative tolerance for floating point errors)
+    if ncols * dwell_time > line_period * (1 + rtol):
+        raise ValueError(
+            f'line acquisition time ({ncols} pixels x {dwell_time * 1e6:.2f} us = {ncols * dwell_time * 1e3:.3f} ms) '
+            f'exceeds line period ({line_period * 1e3:.3f} ms)')
+    if frame_period is not None and nrows * line_period > frame_period * (1 + rtol):
+        raise ValueError(
+            f'frame acquisition time ({nrows} lines x {line_period * 1e3:.3f} ms = {nrows * line_period * 1e3:.2f} ms) '
+            f'exceeds frame period ({frame_period * 1e3:.2f} ms)')
+
+    # Compute pixel column indexes in acquisition order
+    icol = np.tile(np.arange(ncols), (nrows, 1))
+    if bidir:
+        icol[1::2] = icol[1::2, ::-1]
+
+    # Compute pixel times relative to frame onset
+    tframe = np.arange(nrows)[:, None] * line_period + (icol + (0.5 if centered else 0.)) * dwell_time
+
+    # If no frame number specified, return single-frame times
+    if nframes is None:
+        return tframe
+
+    # Otherwise, add frame onset offsets and return stack-level times
+    if frame_period is None:
+        raise ValueError('frame period must be provided to compute multi-frame time vector')
+    return np.arange(nframes)[:, None, None] * frame_period + tframe[None]
+
+
+def get_stim_mask(dims, fps, tpulses, bidir=False, dwell_time=None, line_period=None):
+    '''
+    Construct mask of "stim-on" pixels on stimulus frame
 
     :param dims: 2D dimensions of the frame (in pixels)
     :param fps: frame sampling frequency (Hz)
-    :param tpulses: list of onset and offset times for each pulse
-    :return mask: 2D numpy array
+    :param tpulses: list of onset and offset times for each pulse (s, relative to frame onset)
+    :param bidir (optional): whether raster scanning is bidirectional (e.g. resonant-galvo),
+        in which case odd lines are acquired right-to-left. Otherwise (e.g. galvo-galvo),
+        all lines are acquired left-to-right (defaults to False)
+    :param dwell_time (optional): pixel dwell time (s)
+    :param line_period (optional): time between the onsets of consecutive scan lines (s)
+    :return mask: 2D numpy array, in spatial orientation (i.e. matching stored frames)
+
+    .. note:: if dwell_time and line_period are not both provided, pixels are assumed to be
+        uniformly distributed across the frame period (i.e. without line and frame flyback),
+        which can misplace pixel times by up to ~1 line period.
     '''
-    # Compute number of pixels in frame
-    npixels = np.prod(dims)
-    # Construct serialized scanning time vector
-    tscan = np.arange(npixels) / (fps * npixels)
-    # Populate serialized mask for each pulse
-    mask = get_stim_envelope(tscan, tpulses)
-    # Reshape to frame dimenions and return
-    return mask.reshape(dims)
+    nrows, ncols = dims
+    # If scan timing parameters not provided, assume uniform pixel distribution across frame period
+    if dwell_time is None or line_period is None:
+        logger.warning(
+            'pixel dwell time and/or line period not provided -> assuming uniform pixel timing across frame')
+        dwell_time = 1 / (fps * nrows * ncols)
+        line_period = ncols * dwell_time
+    # Compute pixel acquisition times relative to frame onset
+    tscan = get_scan_time_vector(dims, dwell_time, line_period, frame_period=1 / fps, bidir=bidir)
+    # Populate mask for each pulse, and reshape to frame dimensions
+    return get_stim_envelope(tscan.ravel(), tpulses).reshape(dims)
 
 
 def frame_to_dataframe(y):
@@ -5261,7 +5603,7 @@ def fit_raster_artifact(y, yb, fidx, npre=3, nharmonics=5, time_df=20, ridge=1e-
 
     # Extract arrays of detailed frame and row values
     iframe = y.index.get_level_values(Label.FRAME).to_numpy()
-    irow = y.index.get_level_values(Label.ROW).to_numpy()
+    irow = y.index.get_level_values(get_subframe_key(y.index)).to_numpy()  # intra-frame sample (segment or row) index
     nrows = irow.max() + 1
     nframes = len(y.index.unique(level=Label.FRAME))
 

@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-14 18:28:46
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-11-03 22:45:13
+# @Last Modified time: 2026-12-02 15:18:13
 
 ''' Collection of utilities for operations on files and directories. '''
 
@@ -150,7 +150,7 @@ def get_sorted_filelist(dir, pattern=None):
     :param pattern (optional): naming pattern files must match with.
     :return: list of filenames
     '''
-    # Throw error if directory does not exist
+    # Raise error if directory does not exist
     if not os.path.isdir(dir):
         raise ValueError(f'"{dir}" is not a directory')
     # List directory files in alphabetical order
@@ -160,7 +160,7 @@ def get_sorted_filelist(dir, pattern=None):
     # If pattern provided, clean list of anything that does not match
     if pattern is not None:
         fnames = list(filter(pattern.match, fnames)) 
-    # Throw error if no file was selected
+    # Raise error if no file was selected
     if len(fnames) == 0:
         raise ValueError(f'"{dir}" folder does not contain any tifs')
     return fnames
@@ -431,6 +431,27 @@ def loadtif(fpath, verbose=True, metadata=False, nchannels=1):
         return stack
     else:
         return stack, meta
+
+
+def load_func_stack(fpath, func_channel=None):
+    ''' 
+    Load raw fluorescence stack of a given run, restricted to functional channel if multi-channel
+
+    :param fpath: fukl path to tif stack file
+    :param func_channel (optional): functional channel index (used to multi-channel inputs)
+    :return: 3D array with functional channel stack
+    '''
+    # Load full TIF file 
+    F = loadtif(fpath)
+
+    # If multi-channel, extract and return functional channel
+    if F.ndim == 4:
+        if func_channel is None:
+            raise ValueError('functional channel index must be provided for multi-channel input')
+        return F[func_channel]
+
+    # Oterwise, simply return TIF stack 
+    return F
 
 
 def get_tif_dtype(fpath):
@@ -796,16 +817,16 @@ def save_figs(figsroot, figs, ext='png'):
         v.savefig(os.path.join(figsdir, fname), transparent=True, bbox_inches='tight')
 
 
-def save_rowavg_dataset(fpath, rowavg_dFF, Fbase, stim_mask, stim_evoked_pixelwise_dFF, stim_evoked_pixelwise_dF, info_table):
+def save_segment_average_dataset(fpath, segavg_dFF, Fbase, stim_mask, stim_evoked_pixelwise_dFF, stim_evoked_pixelwise_dF, info_table):
     '''
-    Save row-average dFF dataset into HDF5 file.
+    Save segment-average dFF dataset into HDF5 file.
 
     :param fpath: absolute path to data file
-    :param dFF: (run, trial, time) row-average dFF series
-    :param Fbase: ((run, row), col) dataframe of pixel-wise baseline fluorescence frame
-    :param stim_mask: ((run, row), col) dataframe of stimulus mask frame
-    :param stim_evoked_pixelwise_dFF: ((run, row), col) dataframe of pixel-wise stim-evoked dFF change 
-    :param stim_evoked_pixelwise_dF: ((run, row), col) dataframe of pixel-wise stim-evoked F change
+    :param segavg_dFF: (run, trial, time) segment-average dFF series
+    :param Fbase: ((run, segment), col) dataframe of pixel-wise baseline fluorescence frame
+    :param stim_mask: ((run, segment), col) dataframe of stimulus mask frame
+    :param stim_evoked_pixelwise_dFF: ((run, segment), col) dataframe of pixel-wise stim-evoked dFF change 
+    :param stim_evoked_pixelwise_dF: ((run, segment), col) dataframe of pixel-wise stim-evoked F change
     :param info_table: dataframe containing information about each acquisition run
     :return: None
     '''
@@ -814,9 +835,9 @@ def save_rowavg_dataset(fpath, rowavg_dFF, Fbase, stim_mask, stim_evoked_pixelwi
         os.remove(fpath)
     # Create HDF store object
     with pd.HDFStore(fpath) as store:
-        # Save row-average dFF data
-        logger.info('saving row-average dFF data...')
-        store['rowavg_dFF'] = rowavg_dFF
+        # Save segment-average dFF data
+        logger.info('saving segment-average dFF data...')
+        store['segavg_dFF'] = segavg_dFF
         # Save pixel-wise baseline fluorescence frames
         logger.info('saving pixel-wise baseline fluroescence frames')
         store['Fbase'] = Fbase
@@ -836,27 +857,27 @@ def save_rowavg_dataset(fpath, rowavg_dFF, Fbase, stim_mask, stim_evoked_pixelwi
     logger.info('data successfully saved')
 
 
-def load_rowavg_dataset(fpath):
+def load_segment_average_dataset(fpath):
     '''
-    Load row-average dFF dataset from HDF5 file.
+    Load segment-average dFF dataset from HDF5 file.
 
     :param fpath: absolute path to data file
     :return: 5-tuple with:
-        - (run, trial, time) row-average dFF series
-        - ((run, row), col) dataframe of pixel-wise baseline fluorescence frame
-        - ((run, row), col) dataframe of stimulus mask frame
-        - ((run, row), col) dataframe of pixel-wise stim-evoked dFF change 
-        - ((run, row), col) dataframe of pixel-wise stim-evoked F change 
+        - (run, trial, time) segment-average dFF series
+        - ((run, segment), col) dataframe of pixel-wise baseline fluorescence frame
+        - ((run, segment), col) dataframe of stimulus mask frame
+        - ((run, segment), col) dataframe of pixel-wise stim-evoked dFF change 
+        - ((run, segment), col) dataframe of pixel-wise stim-evoked F change 
         - run-indexed info table
     '''
     # Check that output file is present in directory
     if not os.path.isfile(fpath):
-        raise FileNotFoundError('row-average dFF data file not found in directory')
+        raise FileNotFoundError('segment-average dFF data file not found in directory')
     # Create HDF store object
     with pd.HDFStore(fpath) as store:
-        # Load row-average dFF data
-        logger.info(f'loading row-average dFF data from {os.path.basename(fpath)}')
-        rowavg_dFF = store['rowavg_dFF']
+        # Load segment-average dFF data
+        logger.info(f'loading segment-average dFF data from {os.path.basename(fpath)}')
+        segavg_dFF = store['segavg_dFF']
         # Load pixel-wise baseline fluorescence frames
         logger.info('loading pixel-wise baseline fluroescence frames')
         Fbase = store['Fbase']
@@ -872,7 +893,7 @@ def load_rowavg_dataset(fpath):
         # Load experiment info table
         logger.info('loading experiment info table')
         info_table = store['info_table']
-    return rowavg_dFF, Fbase, stim_mask, stim_evoked_pixelwise_dFF, stim_evoked_pixelwise_dF, info_table
+    return segavg_dFF, Fbase, stim_mask, stim_evoked_pixelwise_dFF, stim_evoked_pixelwise_dF, info_table
 
 
 def save_pulse_evoked_dip(fpath, evoked_dFF_dip, info_table):
@@ -889,7 +910,7 @@ def save_pulse_evoked_dip(fpath, evoked_dFF_dip, info_table):
         os.remove(fpath)
     # Create HDF store object
     with pd.HDFStore(fpath) as store:
-        # Save row-average dFF data
+        # Save pulse-evoked dFF data
         logger.info('saving pulse-evoked dFF dip stats...')
         store['evoked_dFF_dip'] = evoked_dFF_dip
         # Save experiment info table
@@ -908,10 +929,10 @@ def load_pulse_evoked_dip(fpath):
     '''
     # Check that output file is present in directory
     if not os.path.isfile(fpath):
-        raise FileNotFoundError('row-average dFF data file not found in directory')
+        raise FileNotFoundError('pulse-evoked dFF data file not found in directory')
     # Create HDF store object
     with pd.HDFStore(fpath) as store:
-        # Load row-average dFF data
+        # Load pulse-evokd dFF data
         logger.info(f'loading pulse-evoked dFF dip stats from {os.path.basename(fpath)}')
         evoked_dFF_dip = store['evoked_dFF_dip']
         # Load experiment info table

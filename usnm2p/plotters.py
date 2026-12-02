@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-13 11:41:52
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-11-04 22:47:58
+# @Last Modified time: 2026-12-02 15:39:52
 
 ''' Collection of plotting utilities. '''
 
@@ -7040,12 +7040,12 @@ def add_regression_line(add_text=False, ytxt=.9, robust=False, ls='-', **kwargs)
         ax.text(.5, ytxt, regstr, color=color, transform=ax.transAxes, ha='center', va='top')
 
 
-def plot_rowagg_profiles(data, ykey=Label.DFF, col=Label.ISPTA, hue=None, marker=None, color=None, addavg=True,
+def plot_segagg_profiles(data, ykey=Label.DFF, col=Label.ISPTA, hue=None, marker=None, color=None, addavg=True,
                          palette=None, ls='-', tbounds=None, fps=None, col_PRF_mapper=None, col_DC_mapper=None, stimdur=None,
                          stimdelay=0, col_wrap=2, height=2, aspect=3, errorbar='se',
                          stackhue=False):
     ''' 
-    Plot time-varying row-aggregate profiles
+    Plot time-varying segment-aggregate profiles
 
     :param data: multi-index indexed DataFrame containing profiles to plot
     :param ykey: key(s) for the y-axis data (defaults to Label.DFF). If several keys are provided,
