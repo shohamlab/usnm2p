@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-13 11:13:26
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-12-02 21:15:21
+# @Last Modified time: 2026-12-03 20:16:17
 
 ''' Collection of constants used throughout the code base. '''
 
@@ -332,12 +332,13 @@ REF_NFRAMES = 1600  # reference number of frames in any given experimental run (
 NFRAMES_PER_TRIAL = 100  # default number of frames per trial
 DC_REF = 50.  # reference duty cycle value (in %) used to perform pressure amplitude sweeps
 P_REF = .8  # reference pressure amplitude (in MPa) used to perform DC sweeps
+PRF_REF = 100.  # reference pulse repetition frequency (in Hz) used in pressure and DC sweeps
 OFFSET_DIRECTIONS = ('backward', 'left', 'right') # Potential lateral offset directions
 MAX_LASER_POWER_REL_DEV = .15  # maximum allowed relative deviation from reference value for laser power (larger than other values because it typically warms up during experiment)
 MAX_DAQ_REL_DEV = .01  # maximum allowed relative deviation from reference value for acquisition settings
 
 ####################################### INTRA-FRAME & AO EFFECT ANALYSIS ######################################
-MIN_NSAMPLES_PER_AO_PULSE = 9  # minimum numer of samples per stimulation pulse
+MIN_NSAMPLES_PER_AO_PULSE = 8  # minimum numer of samples per stimulation pulse
 
 ####################################### PRE-PROCESSING ######################################
 

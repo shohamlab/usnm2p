@@ -2630,9 +2630,9 @@ def harmonize_run_index(dfs, condition='param'):
     # Loop through timeseries dataframes
     for k, df in dfs.items():
         if Label.FRAME in df.index.names:
-            # Get condition series that contains all non-frame dimensions in
-            # the timeseries with the fewest extra dimensions
-            refdims = list(set(df.index.names) - {Label.FRAME})
+            # Get condition series that contains all non-frame (and non intra-frame sample) dimensions
+            # in the timeseries with the fewest extra dimensions
+            refdims = list(set(df.index.names) - {Label.FRAME, Label.SEGMENT, Label.ROW})
             ref_sk, ref_extrakeys = None, None
             for sk in statkeys:
                 if all(kk in conds[sk].index.names for kk in refdims):
@@ -2668,8 +2668,9 @@ def harmonize_run_index(dfs, condition='param'):
                 .apply(lambda tmp: len(tmp.index.unique(Label.FRAME))
             ))
             if len(nframes_per_dataset.value_counts()) > 1:
-                frameslice = slice(0, nframes_per_dataset.min() - 1)
-                dfs[k] = dfs[k].loc[slice_last_dim(dfs[k].index, frameslice)]
+                frameslice = get_mux_slice(dfs[k].index)
+                frameslice[dfs[k].index.names.index(Label.FRAME)] = slice(0, nframes_per_dataset.min() - 1)
+                dfs[k] = dfs[k].loc[tuple(frameslice)]
             conds[k] = expand_to_match(refcond, dfs[k].index)
     
     # Get condition: run-index mapper
