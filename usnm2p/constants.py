@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-13 11:13:26
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-12-02 15:35:38
+# @Last Modified time: 2026-12-02 21:15:21
 
 ''' Collection of constants used throughout the code base. '''
 
@@ -335,6 +335,9 @@ P_REF = .8  # reference pressure amplitude (in MPa) used to perform DC sweeps
 OFFSET_DIRECTIONS = ('backward', 'left', 'right') # Potential lateral offset directions
 MAX_LASER_POWER_REL_DEV = .15  # maximum allowed relative deviation from reference value for laser power (larger than other values because it typically warms up during experiment)
 MAX_DAQ_REL_DEV = .01  # maximum allowed relative deviation from reference value for acquisition settings
+
+####################################### INTRA-FRAME & AO EFFECT ANALYSIS ######################################
+MIN_NSAMPLES_PER_AO_PULSE = 9  # minimum numer of samples per stimulation pulse
 
 ####################################### PRE-PROCESSING ######################################
 
