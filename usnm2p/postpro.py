@@ -308,24 +308,91 @@ def process_intraframe_fluorescence(y, fidx, fps, npre=3, detrend=False, wroll=N
     return y.rename(name)
 
 
-def interp_over_smooth_pulse_relative_time(y, npts=50):
-    ''' 
-    Harmonize pulse-relative relative vectors across pulses and other dimensions
+def get_sampling_gap_mask(tgrid, t, gap_factor=3.):
+    '''
+    Identify points of a time grid that fall within sampling gaps of an irregularly sampled signal
+    (e.g. line flyback periods), i.e. between consecutive samples separated by more than
+    gap_factor times the median sampling interval. Values interpolated at these points would
+    be fabricated (linear ramps across the gap), rather than measured.
+
+    :param tgrid: time grid (sorted array)
+    :param t: signal sample times (array, not necessarily sorted)
+    :param gap_factor: gap detection threshold, relative to median sampling interval.
+        If None, no gap is detected.
+    :return: boolean array of the same size as tgrid (True = within sampling gap)
+    '''
+    tgrid = np.asarray(tgrid, dtype=float)
+    mask = np.zeros(tgrid.size, dtype=bool)
+    tu = np.unique(np.asarray(t, dtype=float))  # sorted unique sample times
+    if gap_factor is None or tu.size < 3:
+        return mask
+    dt = np.diff(tu)
+    isgap = dt > gap_factor * np.median(dt)
+    if not isgap.any():
+        return mask
+    # For each grid point strictly between 2 samples, check whether the enclosing interval is a gap
+    idx = np.searchsorted(tu, tgrid, side='left')
+    inside = (idx > 0) & (idx < tu.size)
+    ii = idx[inside]
+    mask[inside] = isgap[ii - 1] & (tu[ii] != tgrid[inside])
+    return mask
+
+
+def interp_over_smooth_pulse_relative_time(y, npts=50, by=None, gap_factor=3.):
+    '''
+    Harmonize pulse-relative relative vectors across pulses and other dimensions, by interpolating
+    each pulse profile over a smooth, uniform pulse-relative time vector.
+
+    :param y: (*, pulse, pulse-relative time) indexed series
+    :param npts: number of points of smooth pulse-relative time vector
+    :param by (optional): defines groups of profiles that must share the same pulse-relative time vector
+        (e.g. conditions with identical PRF), while allowing different vectors across groups (e.g.
+        conditions with different PRFs). Either the name of an index level (e.g. Label.RUN), or a series
+        indexed by one of the index levels (e.g. a run-indexed PRF mapper), in which case profiles are
+        grouped by mapped value. If None, a single vector is used for all profiles.
+    :param gap_factor (optional): grid points falling within sampling gaps of a given profile (i.e.
+        intervals larger than gap_factor times its median sampling interval, e.g. due to line flyback
+        at high PRFs) are set to NaN instead of being linearly interpolated, so that subsequent averaging
+        across pulses only relies on measured samples. If None, no gap masking is applied.
+    :return: (*, pulse, pulse-relative time) indexed series with uniform pulse-relative time vectors
     '''
     logger.info(f'interpolating {y.name} values over smooth {npts}-points pulse-relative time vector...')
-    trel = y.index.get_level_values(Label.PULSERELTIME)
-    smooth_trel = np.linspace(trel.min(), trel.max(), npts)
+    gby = [k for k in y.index.names if k != Label.PULSERELTIME]
+    trel = y.index.get_level_values(Label.PULSERELTIME).values.astype(float)
+    yvals = y.values.astype(float)
 
-    def interpfunc(x):
-        return pd.Series(
-            np.interp(
-                smooth_trel, x.index.get_level_values(Label.PULSERELTIME), x, left=np.nan, right=np.nan), 
-            index=pd.Index(smooth_trel, name=Label.PULSERELTIME), name=x.name)
+    # Assign each sample to a pulse-relative time vector group
+    if by is None:
+        gridkeys = np.zeros(len(y), dtype=int)
+    elif isinstance(by, pd.Series):
+        gridkeys = y.index.get_level_values(by.index.name).map(by).values
+    else:
+        gridkeys = y.index.get_level_values(by).values
 
-    return (y
-        .groupby([k for k in y.index.names if k != Label.PULSERELTIME])
-        .apply(interpfunc)
-    )
+    # Compute smooth pulse-relative time vector for each group, spanning its entire pulse-relative time range
+    smooth_trels = {}
+    for k in pd.unique(gridkeys):
+        trel_k = trel[gridkeys == k]
+        smooth_trels[k] = np.linspace(trel_k.min(), trel_k.max(), npts)
+
+    # Interpolate each profile over its group's smooth pulse-relative time vector
+    gkeys, yinterp, tinterp = [], [], []
+    for gkey, ipos in y.groupby(gby).indices.items():
+        tg = smooth_trels[gridkeys[ipos[0]]]
+        x, yy = trel[ipos], yvals[ipos]
+        isort = np.argsort(x)
+        yi = np.interp(tg, x[isort], yy[isort], left=np.nan, right=np.nan)
+        yi[get_sampling_gap_mask(tg, x, gap_factor=gap_factor)] = np.nan
+        gkeys.append(gkey if isinstance(gkey, tuple) else (gkey,))
+        yinterp.append(yi)
+        tinterp.append(tg)
+
+    # Assemble output series
+    gkeys = np.array(gkeys, dtype=object)
+    levels = [np.repeat(gkeys[:, i], npts) for i in range(len(gby))]
+    index = pd.MultiIndex.from_arrays(
+        [*levels, np.concatenate(tinterp)], names=[*gby, Label.PULSERELTIME])
+    return pd.Series(np.concatenate(yinterp), index=index, name=y.name)
 
 
 def get_segment_times(dims, dwell_time, line_period, npix, bidir=False):
@@ -432,6 +499,52 @@ def get_sample_times(index, fidx, fps, tsub=None, subkey=None, verbose=True):
     return (iframe - fidx.iref) / fps + tsubvals
 
 
+def interp_on_common_time(data, dt, gby, ykeys, tbounds=None, tkey=Label.TIME, margin=10e-3, gap_factor=3.):
+    '''
+    Interpolate time-varying profiles onto a common, uniform time grid, so they can be
+    aggregated across groups with different sample timing (e.g. datasets with different scan settings).
+
+    :param data: dataframe containing a time column and profile columns
+    :param dt: time step of the common time grid (s)
+    :param gby: index level(s) identifying individual profiles (e.g. [dataset, run])
+    :param ykeys: column(s) to interpolate. Other columns (except time) are assumed constant
+        within each profile, and their first value is kept.
+    :param tbounds (optional): (tmin, tmax) time bounds of the common grid (s). If None, the whole
+        data time range is used.
+    :param tkey: name of time column (default: Label.TIME)
+    :param margin: time margin (s) around bounds used to select samples for interpolation
+    :param gap_factor (optional): grid points falling within sampling gaps of a given profile (i.e.
+        intervals larger than gap_factor times its median sampling interval, e.g. line flyback periods
+        when sampling several segments per line) are set to NaN instead of being linearly interpolated.
+        If None, no gap masking is applied.
+    :return: dataframe indexed by (*gby, time), with time values identical across profiles
+    '''
+    gby, ykeys = as_iterable(gby), as_iterable(ykeys)
+    otherkeys = [k for k in data.columns if k not in ykeys and k != tkey]
+
+    # Define common time grid (rounded, to ensure identical values across profiles)
+    if tbounds is None:
+        tbounds = (data[tkey].min(), data[tkey].max())
+    tgrid = np.round(np.arange(np.ceil(tbounds[0] / dt), np.floor(tbounds[1] / dt) + 1) * dt, 9)
+
+    # Restrict data to samples around time bounds
+    data = data[data[tkey].between(tbounds[0] - margin, tbounds[1] + margin)]
+
+    # Interpolate each profile onto common time grid
+    out = {}
+    for gkey, gdata in data.groupby(gby):
+        tg = gdata[tkey].values
+        isort = np.argsort(tg)
+        df = pd.DataFrame(
+            {k: np.interp(tgrid, tg[isort], gdata[k].values[isort], left=np.nan, right=np.nan) for k in ykeys},
+            index=pd.Index(tgrid, name=tkey))
+        df.loc[get_sampling_gap_mask(tgrid, tg, gap_factor=gap_factor), ykeys] = np.nan
+        for k in otherkeys:
+            df[k] = gdata[k].iloc[0]
+        out[gkey] = df
+    return pd.concat(out, names=gby)
+
+
 def _resolve_group_param(param, gdict, pname):
     '''
     Resolve value of a (potentially group-specific) parameter for a given group.
@@ -451,7 +564,7 @@ def _resolve_group_param(param, gdict, pname):
 
 
 def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=None, tsub=None,
-                   verbose=True, name=None):
+                   t=None, verbose=True, name=None):
     '''
     Split continous fluorescence profile by pulse.
 
@@ -483,6 +596,10 @@ def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=
         as a series indexed by subkey, or an array indexed by subkey value (see get_segment_times).
         If None, samples are assumed to be uniformly distributed across the frame period
         (inaccurate in the presence of line/frame flyback).
+    :param t (optional): pre-computed sample times w.r.t. stimulus frame onset (s), as an array or
+        series of the same length and order as y (e.g. a time column of the same dataframe). If provided,
+        overrides the computation of sample times from the index (fidx, fps, tsub). Useful when sample
+        timing differs across extra index dimensions (e.g. datasets with different scan settings).
     :param verbose: whether to log process (default to True, unless in recursive call)
     :param name (optional): name to give to procesed fluorescence data. If None, the original name is used
     :return: (*, pulse, pulse-relative time) indexed series of max-rectified fluorescence data,
@@ -501,27 +618,32 @@ def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=
     if extradims:
         logger.info(f'splitting fluorescence signal by pulse across {extradims} combinations')
         name = y.name if name is None else name
-        if tsub is None:
+        if t is not None:
+            t = np.asarray(t, dtype=float)
+            if t.size != y.size:
+                raise ValueError(f'time vector size ({t.size}) does not match data size ({y.size})')
+        elif tsub is None:
             logger.warning('no intra-frame time vector provided -> assuming uniform sample timing across frame')
 
-        def split_group(yy):
-            gkey = yy.name if isinstance(yy.name, tuple) else (yy.name,)
-            gdict = dict(zip(extradims, gkey))
+        # Split each group (using positional indexes to slice time vector consistently)
+        yout = {}
+        for gkey, ipos in y.groupby(extradims).indices.items():
+            gdict = dict(zip(extradims, gkey if isinstance(gkey, tuple) else (gkey,)))
             if isinstance(onset, str) and onset == 'auto':
                 if Label.DATASET not in gdict:
                     raise ValueError('automatic onset extraction only works on dataset-indexed inputs')
                 gonset = DATASET_STIM_TRIG_DELAY.get(gdict[Label.DATASET], DEFAULT_STIM_TRIG_DELAY)
             else:
                 gonset = _resolve_group_param(onset, gdict, 'onset')
-            return split_by_pulse(
-                yy.droplevel(extradims), fidx, fps, dur,
+            yout[gkey] = split_by_pulse(
+                y.iloc[ipos].droplevel(extradims), fidx, fps, dur,
                 _resolve_group_param(PRF, gdict, 'PRF'),
                 onset=gonset,
                 DC=_resolve_group_param(DC, gdict, 'DC'),
                 tpre=_resolve_group_param(tpre, gdict, 'tpre'),
-                subkey=subkey, tsub=tsub, verbose=False, name=name)
-
-        yout = y.groupby(extradims).apply(split_group)
+                subkey=subkey, tsub=tsub, t=t[ipos] if t is not None else None,
+                verbose=False, name=name)
+        yout = pd.concat(yout, names=extradims)
         _check_samples_per_pulse(yout)
         return yout
 
@@ -531,7 +653,11 @@ def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=
             raise ValueError(f'{k} must be resolved to a scalar for single-group inputs')
 
     # Compute sample times relative to stimulus onset
-    tstim = get_sample_times(y.index, fidx, fps, tsub=tsub, subkey=subkey, verbose=verbose) - onset
+    if t is None:
+        t = get_sample_times(y.index, fidx, fps, tsub=tsub, subkey=subkey, verbose=verbose)
+    tstim = np.asarray(t, dtype=float) - onset
+    if tstim.size != y.size:
+        raise ValueError(f'time vector size ({tstim.size}) does not match data size ({y.size})')
 
     # If not provided, set pre-pulse window to mean interval between consecutive samples
     # around the stimulus window (including any line/frame flyback periods), which should guarantee
@@ -5446,34 +5572,48 @@ def rect_pulse_template(n, istart, npulse, A, y0, smooth_sigma):
     return v + y0
 
 
-def _fit_pulse_template_from_params(y, fs, PD):
+def _fit_pulse_template_from_params(y, fs, PD, ionset=None):
     '''
     Fit template to pulse-evoked dFF dip signal
-    
+
     :param y: input dFF signal
     :param fs: signal sampling frequency (Hz)
-    :param PD: pulse duration (s) 
+    :param PD: pulse duration (s)
+    :param ionset (optional): index of pulse onset in signal, used as fallback initial guess for template
+        starting index when the default guess (~1 ms after window start) falls outside the first third
+        of the window (i.e. for short pulse repetition intervals).
     :return: fitted template parameters
     '''
     # Create template generation function
     def make_template(x, *args):
         return rect_pulse_template(x.size, *args)
 
-    # Extract peak-to-peak and max signal value in window  
+    # Extract peak-to-peak and max signal value in window
     yptp, ymax, ystd = np.ptp(y), y.max(), y.std()
+
+    # Initial guess for starting index (~1 ms after window start, or pulse onset index
+    # if outside of first third of window), and its upper bound (first third of window,
+    # extended to include initial guess if needed).
+    # Note: since template is discretized, starting index barely moves from its initial guess
+    # during optimization.
+    istart0 = int(np.round(1e-3 * fs))
+    if istart0 > y.size // 3 and ionset is not None:
+        istart0 = ionset
+    istart0 = int(np.clip(istart0, 0, y.size - 1))
+    istart_max = max(y.size // 3, istart0 + 1)
 
     # Initial guess
     p0_dict = {
-        'istart': int(np.round(1e-3 * fs)),  # starting index: index corresponding to ~1 ms after start 
-        'npulse': int(np.round(PD * fs)) + 1,  # number of pulse indexes: ~PD at sampling frequency
-        'A': -yptp,  # dip amplitude: negative peak-to-peak amplitude in window  
+        'istart': istart0,  # starting index
+        'npulse': min(int(np.round(PD * fs)) + 1, y.size),  # number of pulse indexes: ~PD at sampling frequency
+        'A': -yptp,  # dip amplitude: negative peak-to-peak amplitude in window
         'y0': ymax,  # baseline: max value in window
-        'smooth_sigma': 5e-5 * fs  # smoothing factor: ~0.05 ms at sampling frequency 
+        'smooth_sigma': 5e-5 * fs  # smoothing factor: ~0.05 ms at sampling frequency
     }
 
     # Search bounds
     pbounds_dict = {
-        'istart': (0, y.size // 3),  # starting index: first third of window
+        'istart': (0, istart_max),  # starting index: first third of window
         'npulse': (0, y.size),  # number of indexes in pulse: up entire window size
         'A': (-np.inf, np.inf), 
         'y0': (-np.inf, np.inf),
@@ -5508,31 +5648,43 @@ def _fit_pulse_template_from_params(y, fs, PD):
     return popt_dict
 
 
-def fit_pulse_template(df, ykey, PRF=1e2):
+def fit_pulse_template(df, ykey, PRF=None):
     '''
     Fit template to pulse-evoked dip signal provided as part of dataframe
 
-    :param df: time-indexed dataframe containing signal and DC columns
+    :param df: pulse-relative time (ms) indexed dataframe containing signal and (optionally) DC and PRF columns
     :param ykey: name of signal column
-    :param PRF: pulse repetition frequency (Hz)
+    :param PRF (optional): pulse repetition frequency (Hz). If None, extracted from PRF column of
+        dataframe if present, otherwise set to reference PRF.
     :return: pandas Series with fitted parameters
     '''
-    # Extract DC from dataframe, and compute pulse duration
+    # Extract DC and PRF from dataframe, and compute pulse duration
     try:
         DC = get_singleton(df, Label.DC) * 1e-2  # (-)
     except KeyError:
-        DC = 0.5 
+        DC = 0.5
+    if PRF is None:
+        try:
+            PRF = get_singleton(df, Label.PRF)  # Hz
+        except KeyError:
+            PRF = PRF_REF
     PD = DC / PRF  # s
-    
-    # Extract sampling frequency from dataframe index 
+
+    # Extract sampling frequency from dataframe index
     t = df.index.values  # ms
     fs = 1 / (t[1] - t[0]) * 1e3  # Hz
 
     # Extract signal and remove NaN values
-    y = df[ykey].dropna().values
+    y = df[ykey].dropna()
+    if df.loc[y.index[0]:y.index[-1], ykey].isna().any():
+        logger.warning(
+            f'{ykey} signal contains NaN values within its valid range -> template fit may be distorted')
+
+    # Extract index of pulse onset (i.e. closest to zero pulse-relative time) in valid signal
+    ionset = int(np.argmin(np.abs(y.index.values)))
 
     # Fit template to signal, and return fitted parameters
-    popt = _fit_pulse_template_from_params(y, fs, PD)
+    popt = _fit_pulse_template_from_params(y.values, fs, PD, ionset=ionset)
 
     # Return as series
     return pd.Series(popt)
