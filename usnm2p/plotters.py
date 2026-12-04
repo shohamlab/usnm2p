@@ -7229,8 +7229,8 @@ def plot_frames(data, gby=None, title=None, height=3, colwrap=5, cmap='auto', qm
     
     # Create figure layout with appropriate number of axes 
     naxes = groups.ngroups
-    nrows, ncols = naxes // colwrap + 1, min(naxes, colwrap)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * height, nrows * height))
+    nrows, ncols = int(np.ceil(naxes / colwrap)), min(naxes, colwrap)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * height, nrows * height), squeeze=False)
     for ax in axes.ravel():
         ax.axis('off')
     
