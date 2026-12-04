@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2025-07-09 17:20:08
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2025-10-21 11:44:59
+# @Last Modified time: 2026-12-04 21:00:51
 
 ''' Utility script to run intraframe analysis notebook '''
 
@@ -26,7 +26,7 @@ if __name__ == '__main__':
     # Extract general execution parameters
     input_nbpath, outdir, mpi, ask_confirm, proc_queue = parse_notebook_exec_args(args)
 
-    dataroot = os.path.join(get_data_root(kind=DataRoot.ROWAVG), args['analysis'])
+    dataroot = os.path.join(get_data_root(kind=DataRoot.SEGAVG), args['analysis'])
     if args['mouseline'] is None:
         mouselines = os.listdir(dataroot)
     else:
