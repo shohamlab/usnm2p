@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-13 11:13:26
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-12-03 20:16:17
+# @Last Modified time: 2026-12-04 13:00:25
 
 ''' Collection of constants used throughout the code base. '''
 
@@ -42,8 +42,12 @@ class Label:
     TSTIM = 'tstim (s)'
 
     # Acquisition
-    FPS = 'fps'
+    FPS = 'fps'  # frame per second
     LPF = 'lpf'  # lines per frame
+    BIDIRSCAN = 'is_bidir_scanning'
+    TDWELL = 'dwell_time'  # dwell time
+    TLINE = 'line_period'  # line period
+    TFRAME = 'frame_period'  # frame period (s)
     NPIXPERSEG = 'npix_per_seg'  # number of pixels per segment
     NPERTRIAL = 'trial_length'
     NTRIALS = 'ntrials'
