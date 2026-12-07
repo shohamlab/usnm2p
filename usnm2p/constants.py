@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-13 11:13:26
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-12-04 13:00:25
+# @Last Modified time: 2026-12-07 11:14:37
 
 ''' Collection of constants used throughout the code base. '''
 
@@ -449,12 +449,15 @@ STIM_ONSET_DICT = {
 }
 
 DEFAULT_STIM_TRIG_DELAY = 9e-3  # Default stimulus trigger delay in seconds (inferred from data)
+BRUKER26_STIM_TRIG_DELAY = 0.  # stimulus trigger delay for 2026 aqcuisitions (in seconds)
 DATASET_STIM_TRIG_DELAY = {  # Dataset-specific variations in stimulus trigger delay (inferred from data) 
     '20191112_mouse12_region1': 0.,   # main line3 
     '20191112_mouse12_region2_layer5': 0.,  # main line3
     '20190516_mouse8_region2': 18e-3,   # main sst
 }
-def get_stim_trig_delay(dataset_ID):
+def get_stim_trig_delay(mouseline, dataset_ID):
+    if mouseline == 'theo_line3':
+        return BRUKER26_STIM_TRIG_DELAY
     return DATASET_STIM_TRIG_DELAY.get(dataset_ID, DEFAULT_STIM_TRIG_DELAY)
 
 MAX_TEMPLATE_MATCHING_SHIFT = 5e-3  # Maximum signal shift allowed during template matching (in s) 

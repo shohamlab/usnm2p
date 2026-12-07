@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-14 18:28:46
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-12-02 15:18:13
+# @Last Modified time: 2026-12-07 12:22:55
 
 ''' Collection of utilities for operations on files and directories. '''
 
@@ -817,16 +817,26 @@ def save_figs(figsroot, figs, ext='png'):
         v.savefig(os.path.join(figsdir, fname), transparent=True, bbox_inches='tight')
 
 
-def save_segment_average_dataset(fpath, segavg_dFF, Fbase, stim_mask, stim_evoked_pixelwise_dFF, stim_evoked_pixelwise_dF, info_table):
+def save_segment_average_dataset(
+        fpath,
+        stim_mask,
+        pixelwise_Fbase,
+        pixelwise_stim_evoked_dF,
+        pixelwise_stim_evoked_dFF,
+        segavg_Fbase,
+        segavg_dF,
+        info_table
+    ):
     '''
-    Save segment-average dFF dataset into HDF5 file.
+    Save segment-average dF dataset into HDF5 file.
 
     :param fpath: absolute path to data file
-    :param segavg_dFF: (run, trial, time) segment-average dFF series
-    :param Fbase: ((run, segment), col) dataframe of pixel-wise baseline fluorescence frame
-    :param stim_mask: ((run, segment), col) dataframe of stimulus mask frame
-    :param stim_evoked_pixelwise_dFF: ((run, segment), col) dataframe of pixel-wise stim-evoked dFF change 
-    :param stim_evoked_pixelwise_dF: ((run, segment), col) dataframe of pixel-wise stim-evoked F change
+    :param stim_mask: ((run, row), col) dataframe of stimulus mask frame
+    :param pixelwise_Fbase: ((run, row), col) dataframe of pixel-wise baseline fluorescence frame
+    :param pixelwise_stim_evoked_dF: ((run, row), col) dataframe of pixel-wise stim-evoked F change
+    :param pixelwise_stim_evoked_dFF: ((run, row), col) dataframe of pixel-wise stim-evoked dFF change 
+    :param segavg_Fbase: (run, segment) segment-average Fbase series
+    :param segavg_dF: (run, trial, frame, segment) segment-average dF series
     :param info_table: dataframe containing information about each acquisition run
     :return: None
     '''
@@ -835,65 +845,97 @@ def save_segment_average_dataset(fpath, segavg_dFF, Fbase, stim_mask, stim_evoke
         os.remove(fpath)
     # Create HDF store object
     with pd.HDFStore(fpath) as store:
-        # Save segment-average dFF data
-        logger.info('saving segment-average dFF data...')
-        store['segavg_dFF'] = segavg_dFF
+        # Save stimulus mask
+        logger.info('saving stimulus mask')
+        store['stim_mask'] = stim_mask
+
         # Save pixel-wise baseline fluorescence frames
         logger.info('saving pixel-wise baseline fluroescence frames')
-        store['Fbase'] = Fbase
-        # Save stimulus masks
-        logger.info('saving stimulus masks') 
-        store['stim_mask'] = stim_mask
-        # Save pixel-wise stim-evoked pixelwise dFF 
-        logger.info('saving pixel-wise stim-evoked dFF change')
-        store['stim_evoked_pixelwise_dFF'] = stim_evoked_pixelwise_dFF
+        store['pixelwise_Fbase'] = pixelwise_Fbase
+        
         # Save pixel-wise stim-evoked pixelwise dF 
         logger.info('saving pixel-wise stim-evoked F change')
-        store['stim_evoked_pixelwise_dF'] = stim_evoked_pixelwise_dF
+        store['pixelwise_stim_evoked_dF'] = pixelwise_stim_evoked_dF
+
+        # Save pixel-wise stim-evoked pixelwise dFF 
+        logger.info('saving pixel-wise stim-evoked dFF change')
+        store['pixelwise_stim_evoked_dFF'] = pixelwise_stim_evoked_dFF
+
+        # Save segment-average Fbase data
+        logger.info('saving segment-average Fbase data')
+        store['segavg_Fbase'] = segavg_Fbase
+        
+        # Save segment-average dF data
+        logger.info('saving segment-average dF data')
+        store['segavg_dF'] = segavg_dF
+                
         # Save experiment info table
         logger.info('saving experiment info table...')
         store['info_table'] = info_table
+
     # Log success
     logger.info('data successfully saved')
 
 
 def load_segment_average_dataset(fpath):
     '''
-    Load segment-average dFF dataset from HDF5 file.
+    Load segment-average dF dataset from HDF5 file.
 
     :param fpath: absolute path to data file
-    :return: 5-tuple with:
-        - (run, trial, time) segment-average dFF series
-        - ((run, segment), col) dataframe of pixel-wise baseline fluorescence frame
-        - ((run, segment), col) dataframe of stimulus mask frame
-        - ((run, segment), col) dataframe of pixel-wise stim-evoked dFF change 
-        - ((run, segment), col) dataframe of pixel-wise stim-evoked F change 
+    :return: 7-tuple with:
+        - ((run, row), col) dataframe of stimulus mask frame
+        - ((run, row), col) dataframe of pixel-wise baseline fluorescence frame
+        - ((run, row), col) dataframe of pixel-wise stim-evoked F change 
+        - ((run, row), col) dataframe of pixel-wise stim-evoked dFF change 
+        - (run, segment) segment-average Fbase series
+        - (run, trial, frame, segment) segment-average dF series
         - run-indexed info table
     '''
     # Check that output file is present in directory
     if not os.path.isfile(fpath):
-        raise FileNotFoundError('segment-average dFF data file not found in directory')
+        raise FileNotFoundError('data file not found in directory')
+
     # Create HDF store object
     with pd.HDFStore(fpath) as store:
-        # Load segment-average dFF data
-        logger.info(f'loading segment-average dFF data from {os.path.basename(fpath)}')
-        segavg_dFF = store['segavg_dFF']
+        logger.info(f'loading data from {os.path.basename(fpath)}')
+        # Load stimulus masks
+        logger.info('loading stimulus masks') 
+        stim_mask = store['stim_mask']
+
         # Load pixel-wise baseline fluorescence frames
         logger.info('loading pixel-wise baseline fluroescence frames')
-        Fbase = store['Fbase']
-        # Load stimulus masks
-        logger.info('lpading stimulus masks') 
-        stim_mask = store['stim_mask']
-        # Load pixel-wise stim-evoked pixelwise dFF 
-        logger.info('loading pixel-wise stim-evoked dFF change')
-        stim_evoked_pixelwise_dFF = store['stim_evoked_pixelwise_dFF']
+        pixelwise_Fbase = store['pixelwise_Fbase']
+        
         # Load pixel-wise stim-evoked pixelwise dF 
         logger.info('loading pixel-wise stim-evoked F change')
-        stim_evoked_pixelwise_dF = store['stim_evoked_pixelwise_dF']
+        pixelwise_stim_evoked_dF = store['pixelwise_stim_evoked_dF']
+
+        # Load pixel-wise stim-evoked pixelwise dFF 
+        logger.info('loading pixel-wise stim-evoked dFF change')
+        pixelwise_stim_evoked_dFF = store['pixelwise_stim_evoked_dFF']
+
+        # Load segment-average Fbase data
+        logger.info('loading segment-wise baseline fluroescence data')
+        segavg_Fbase = store['segavg_Fbase']
+
+        # Load segment-average dF data
+        logger.info('loading segment-wise dF fluroescence profiles')
+        segavg_dF = store['segavg_dF']
+
         # Load experiment info table
         logger.info('loading experiment info table')
         info_table = store['info_table']
-    return segavg_dFF, Fbase, stim_mask, stim_evoked_pixelwise_dFF, stim_evoked_pixelwise_dF, info_table
+
+    # Return all data fields in a tuple
+    return (
+        stim_mask,
+        pixelwise_Fbase,
+        pixelwise_stim_evoked_dF, 
+        pixelwise_stim_evoked_dFF,
+        segavg_Fbase,
+        segavg_dF,
+        info_table
+    )
 
 
 def save_pulse_evoked_dip(fpath, evoked_dFF_dip, info_table):
