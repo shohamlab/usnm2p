@@ -896,7 +896,7 @@ def load_segment_average_dataset(fpath):
         raise FileNotFoundError('data file not found in directory')
 
     # Create HDF store object
-    with pd.HDFStore(fpath) as store:
+    with pd.HDFStore(fpath, mode='r') as store:
         logger.info(f'loading data from {os.path.basename(fpath)}')
         # Load stimulus masks
         logger.info('loading stimulus masks') 
@@ -973,7 +973,7 @@ def load_pulse_evoked_dip(fpath):
     if not os.path.isfile(fpath):
         raise FileNotFoundError('pulse-evoked dFF data file not found in directory')
     # Create HDF store object
-    with pd.HDFStore(fpath) as store:
+    with pd.HDFStore(fpath, mode='r') as store:
         # Load pulse-evokd dFF data
         logger.info(f'loading pulse-evoked dFF dip stats from {os.path.basename(fpath)}')
         evoked_dFF_dip = store['evoked_dFF_dip']
@@ -1030,7 +1030,7 @@ def load_conditioned_dataset(fpath):
     if not os.path.isfile(fpath):
         raise FileNotFoundError('conditioned data file not found in directory')
     # Create HDF store object
-    with pd.HDFStore(fpath) as store:
+    with pd.HDFStore(fpath, mode='r') as store:
         # Load experiment info table
         logger.info('loading experiment info table...')
         info_table = store['info_table']
@@ -1130,7 +1130,7 @@ def load_processed_dataset(fpath, keys=None):
     out = {}
 
     # Open HDF store object and load data, 1 structure at a time
-    with pd.HDFStore(fpath) as store:
+    with pd.HDFStore(fpath, mode='r') as store:
         logger.info(f'loading mouse-region data from {os.path.basename(fpath)}')
         for k in keys:
             try:
