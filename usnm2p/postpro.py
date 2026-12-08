@@ -2780,81 +2780,91 @@ def harmonize_run_index(dfs, condition='param'):
     except KeyError:
         raise ValueError(f'unknown condition key: "{condition}"')
 
-    # Initialize empty conditions dictionary 
-    conds = {}
-    logger.info(f'generating expanded conditions...')
+    # Conditions are defined per run: all operations below are performed on (dataset, run) keys,
+    # and the new run index is then propagated to all rows via index codes (no per-row
+    # condition strings), which scales to very large (e.g. intra-frame timeseries) dataframes
+    def get_run_keys(df):
+        ''' Extract (dataset, run) key of each row from dataframe index '''
+        keys = [k for k in (Label.DATASET, Label.RUN) if k in df.index.names]
+        rk = df.index.droplevel([k for k in df.index.names if k not in keys])
+        if isinstance(rk, pd.MultiIndex) and list(rk.names) != keys:
+            rk = rk.reorder_levels(keys)
+        return rk
 
-    # Get conditions from each stat dataframe
-    min_ndims, ref_minkey = np.inf, None 
+    # Get run-level conditions from each stat dataframe (i.e. without frame dimension),
+    # evaluated on the first row of each run
+    logger.info('generating run-level conditions...')
+    runconds, min_ndims, ref_minkey = {}, np.inf, None
     for k, df in dfs.items():
         if Label.FRAME not in df.index.names:
-            conds[k] = condfunc(df).rename('condition')
-            if conds[k].index.nlevels < min_ndims:
-                min_ndims = conds[k].index.nlevels
-                ref_minkey = k
-    statkeys = list(conds.keys())
-    
-    # Loop through timeseries dataframes
-    for k, df in dfs.items():
-        if Label.FRAME in df.index.names:
-            # Get condition series that contains all non-frame (and non intra-frame sample) dimensions
-            # in the timeseries with the fewest extra dimensions
-            refdims = list(set(df.index.names) - {Label.FRAME, Label.SEGMENT, Label.ROW})
-            ref_sk, ref_extrakeys = None, None
-            for sk in statkeys:
-                if all(kk in conds[sk].index.names for kk in refdims):
-                    extrakeys = list(set(conds[sk].index.names) - set(refdims))
-                    if ref_extrakeys is None or len(extrakeys) < len(ref_extrakeys):
-                        ref_sk, ref_extrakeys = sk, extrakeys
-            
+            rk = get_run_keys(df)
+            isfirst = ~rk.duplicated()
+            runconds[k] = pd.Series(condfunc(df[isfirst]).values, index=rk[isfirst], name='condition')
+            if df.index.nlevels < min_ndims:
+                min_ndims, ref_minkey = df.index.nlevels, k
+    if ref_minkey is None:
+        raise ValueError('could not find any condition stats dataframe (i.e. without frame dimension)')
 
-            # If no reference condition is found, raise error 
-            if ref_sk is None:
-                raise ValueError(f'could not find reference condition stats for {k} timeseries')
+    # Combine run-level conditions across stat dataframes, and check their consistency
+    allconds = pd.concat(runconds.values())
+    nconds_per_run = allconds.groupby(level=list(allconds.index.names)).nunique()
+    if (nconds_per_run > 1).any():
+        raise ValueError(
+            f'inconsistent conditions across dataframes for runs:\n{nconds_per_run[nconds_per_run > 1]}')
+    allconds = allconds[~allconds.index.duplicated()]
 
-            # Otherwise, get reference condition
-            refcond = conds[ref_sk]
+    # Get condition: run-index mapper (from stat dataframe with fewest dimensions),
+    # and derive new run index for each (dataset, run) key
+    mapper = get_run_mapper(runconds[ref_minkey])
+    logger.debug(f'run map:\n{pd.Series(mapper)}')
+    newruns = allconds.map(mapper)
+    if newruns.isna().any():
+        raise ValueError(
+            f'conditions not found in "{ref_minkey}" reference: {allconds[newruns.isna()].unique()}')
+    newruns = newruns.astype(int)
 
-            # If extra dimensions are present, reduce dimensionality of 
-            # reference condition by sampling first value for each extra dimension 
-            s = f'expanding "{ref_sk}" condition'
-            if len(ref_extrakeys) > 0:
-                gby = list(filter(lambda x: x not in ref_extrakeys, refcond.index.names))
-                s = f'{s} w/o. {ref_extrakeys} dimensions'
-                refcond = refcond.groupby(gby).first()
-            
-            # Create expanded condition compatible with timeseries
-            s = f'{s} to match "{k}" timeseries'
-            logger.info(s)
-
-            # If number of frames per trial varies across datasets, 
-            # crop everything to min number of frames per trial
-            nframes_per_dataset = (
-                dfs[k]
-                .groupby(Label.DATASET)
-                .apply(lambda tmp: len(tmp.index.unique(Label.FRAME))
-            ))
-            if len(nframes_per_dataset.value_counts()) > 1:
-                frameslice = get_mux_slice(dfs[k].index)
-                frameslice[dfs[k].index.names.index(Label.FRAME)] = slice(0, nframes_per_dataset.min() - 1)
-                dfs[k] = dfs[k].loc[tuple(frameslice)]
-            conds[k] = expand_to_match(refcond, dfs[k].index)
-    
-    # Get condition: run-index mapper
-    mapper = get_run_mapper(conds[ref_minkey])
-    logger.debug(f'run map:\n{pd.Series(mapper)}')    
-    
-    # Get new run indexes column and update appropriate data index level
+    # For each dataframe
     dfs_out = {}
     for k, df in dfs.items():
+        # If timeseries dataframe with number of frames per trial varying across datasets,
+        # crop everything to min number of frames per trial
+        if Label.FRAME in df.index.names and Label.DATASET in df.index.names:
+            idx = df.index
+            nframes_per_dataset = (
+                pd.Series(np.asarray(idx.codes[idx.names.index(Label.FRAME)]))
+                .groupby(np.asarray(idx.codes[idx.names.index(Label.DATASET)]))
+                .nunique()
+            )
+            if nframes_per_dataset.nunique() > 1:
+                logger.info(f'cropping "{k}" to {nframes_per_dataset.min()} frames per trial')
+                frameslice = get_mux_slice(idx)
+                frameslice[idx.names.index(Label.FRAME)] = slice(0, nframes_per_dataset.min() - 1)
+                df = df.loc[tuple(frameslice)]
+
+        # Find new run index of each row from its (dataset, run) key
         logger.info(f'updating {k} run index')
-        dfs_out[k] = update_run_index(df, conds[k].map(mapper))
-        
+        ipos = newruns.index.get_indexer(get_run_keys(df))
+        if (ipos == -1).any():
+            raise ValueError(f'could not find conditions for some runs of "{k}"')
+        newrun = newruns.values[ipos]
+
+        # Update run index level (in place), by replacing its level values and codes
+        idx = df.index
+        if isinstance(idx, pd.MultiIndex):
+            irun = idx.names.index(Label.RUN)
+            df.index = (idx
+                .set_levels(pd.Index(np.arange(len(mapper))), level=irun, verify_integrity=False)
+                .set_codes(newrun, level=irun, verify_integrity=False)
+                .remove_unused_levels())
+        else:
+            df.index = pd.Index(newrun, name=Label.RUN)
+        dfs_out[k] = df
+
         # SANITY CHECK: Check that RUNID column has a unique value for each dataset and run
-        if Label.RUNID in df.columns:
-            for (d, r), runid in df[Label.RUNID].groupby([Label.DATASET, Label.RUN]):
-                if runid.nunique() > 1:
-                    raise ValueError(f'found non-unique run ID for dataset {d} and run {r}: {runid.unique()}')
+        if isinstance(df, pd.DataFrame) and Label.RUNID in df.columns:
+            nids = df[Label.RUNID].groupby(level=[Label.DATASET, Label.RUN]).nunique()
+            if (nids > 1).any():
+                raise ValueError(f'found non-unique run IDs for (dataset, run) combinations:\n{nids[nids > 1]}')
     
     # If only one harmonized dataframe, return it
     if len(dfs_out) == 1 and '_' in dfs_out:
@@ -4007,12 +4017,15 @@ def find_in_dataframe(df, key):
 
 def free_expand(s, ref_df, verbose=True):
     '''
-    Expand series to a higher-dimensional dataframe
-    
-    :param s: input pandas Series object
+    Expand series (or dataframe) to a higher-dimensional dataframe, i.e. assign to each
+    reference row the input value whose index matches the reference row's values along
+    the input index dimensions (found in either the reference index or its columns).
+
+    :param s: input pandas Series or DataFrame object, with unique index
     :param ref_df: reference dataframe to match index dimensions to
     :param verbose: whether to log process
-    :return: expanded pandas Series object
+    :return: expanded pandas Series (or DataFrame) object, with same index (and row order) as
+        reference dataframe. Reference rows with null keys are assigned NaN values.
     '''
     if verbose:
         # Log process
@@ -4024,43 +4037,62 @@ def free_expand(s, ref_df, verbose=True):
         ref_desc = f'({describe_dataframe_index(ref_df)}) reference dataframe'
         logger.info(f'expanding {s_desc} to match {ref_desc}')
 
-    # If dataframe input, expand each constituent column
-    if isinstance(s, pd.DataFrame):
-        return pd.concat([free_expand(s[k], ref_df, verbose=False) for k in s], axis=1)
+    # Check input index uniqueness
+    if not s.index.is_unique:
+        raise ValueError('cannot expand input with duplicate index entries')
 
-    # Extract index dimensions of series to expand
+    # Extract key of each reference row along input index dimensions (in input level order),
+    # from reference index levels or data columns
     gby = list(s.index.names)
-   
-    # Create function to find value in series and return an expanded vector
-    def find_and_expand(df):
-        idx_small = [find_in_dataframe(df, k)[0] for k in gby]
-        val_small = s.loc[tuple(idx_small)]
-        return pd.Series(index=df.index, data=val_small)
+    if all(k in ref_df.index.names for k in gby):
+        refkeys = ref_df.index.droplevel([k for k in ref_df.index.names if k not in gby])
+        if isinstance(refkeys, pd.MultiIndex) and list(refkeys.names) != gby:
+            refkeys = refkeys.reorder_levels(gby)
+    else:
+        arrays = [np.asarray(find_in_dataframe(ref_df, k)) for k in gby]
+        if len(gby) > 1:
+            refkeys = pd.MultiIndex.from_arrays(arrays, names=gby)
+        else:
+            refkeys = pd.Index(arrays[0], name=gby[0])
 
-    # Group by small index dimensions and apply function
-    out = ref_df.groupby(gby).apply(find_and_expand).rename(s.name)
+    # Find position of each reference key in input index (vectorized hash lookup)
+    ipos = s.index.get_indexer(refkeys)
 
-    # Remove redundant index dimensions generated by apply, if any
-    outdims = list(out.index.names)
-    while len(outdims) > len(set(outdims)):
-        out = out.droplevel(0)
-        outdims = list(out.index.names)
-    
-    # Remove extra index dimensions generated by apply, if any
-    extra_levels = list(filter(lambda x: x not in ref_df.index.names, out.index.names))
-    if len(extra_levels) > 0:
-        out = out.droplevel(extra_levels)
+    # Identify reference rows with null keys (expanded as NaN), and raise error for other unmatched keys
+    if isinstance(refkeys, pd.MultiIndex):
+        isnull = np.any([np.asarray(c) == -1 for c in refkeys.codes], axis=0)
+    else:
+        isnull = np.asarray(refkeys.isna())
+    ismissing = ipos == -1
+    if (ismissing & ~isnull).any():
+        missing = refkeys[ismissing & ~isnull].unique()
+        raise KeyError(f'{len(missing)} reference key(s) not found in input index, e.g. {list(missing[:3])}')
 
-    # Sort index and return
-    return out.sort_index()
+    # Take input values at matched positions, assign NaN to null keys, and set reference index
+    out = s.iloc[np.where(ismissing, 0, ipos)]
+    if ismissing.any():
+        out = out.copy()
+        out.iloc[ismissing] = np.nan
+    out.index = ref_df.index
+    return out
 
 
 def free_expand_and_add(smalldf, largedf, prefix=None):
+    '''
+    Expand dataframe to match a higher-dimensional dataframe (see free_expand), and add its
+    columns to that dataframe.
+
+    :param smalldf: dataframe to expand
+    :param largedf: reference dataframe, to which expanded columns are added (in place)
+    :param prefix (optional): prefix to add to expanded column names
+    :return: reference dataframe with added columns
+    '''
     exp_smalldf = free_expand(smalldf, largedf)
     if prefix is not None:
         exp_smalldf = exp_smalldf.add_prefix(prefix)
+    # Assign by position (expanded data shares the reference row order)
     for k in exp_smalldf:
-        largedf[k] = exp_smalldf[k]
+        largedf[k] = exp_smalldf[k].values
     return largedf
 
 

@@ -280,22 +280,54 @@ def repeat_along_new_dim(df, name, inds):
     :param inds: values of the new index level
     :return: dataframe expanded along the new index dimension
     '''
-    newdf = df.copy()
-    newdf[name] = [inds.values] * len(df)
-    return newdf.explode(name).set_index(name, append=True)
+    return repeat_along_new_dims(df, {name: inds})
 
 
 def repeat_along_new_dims(df, newdims):
     '''
-    Repeat dataframe values along multiple new index levels
-    
-    :param df: input dataframe
+    Repeat dataframe values along multiple new index levels (appended to existing index levels).
+    Output rows are ordered by input row, then by new index level values (in the order of
+    the newdims dictionary, and of the provided values for each level).
+
+    :param df: input dataframe (or series)
     :param newdims: dictionary of names and indices for each new index level
     :return: dataframe expanded along all new index dimensions
     '''
-    for name, inds in newdims.items():
-        df = repeat_along_new_dim(df, name, inds)
-    return df
+    if len(newdims) == 0:
+        return df
+
+    # Compute number of values along each new dimension, and total expansion factor
+    newinds = {k: pd.Index(v) for k, v in newdims.items()}
+    sizes = [len(v) for v in newinds.values()]
+    nexp = int(np.prod(sizes))
+
+    # Repeat input rows (each row repeated nexp times consecutively)
+    nrows = len(df)
+    irows = np.repeat(np.arange(nrows), nexp)
+    out = df.iloc[irows]
+
+    # Extract levels and codes of existing index, repeated along rows
+    idx = df.index
+    if isinstance(idx, pd.MultiIndex):
+        levels, names = list(idx.levels), list(idx.names)
+        codes = [np.asarray(c)[irows] for c in idx.codes]
+    else:
+        c, lev = pd.factorize(idx, sort=True)
+        levels, codes, names = [lev], [c[irows]], [idx.name]
+
+    # Add levels and codes for each new dimension (tiled across preceding dimensions,
+    # repeated across following dimensions)
+    for j, (name, inds) in enumerate(newinds.items()):
+        lev = inds.unique().sort_values()
+        c = lev.get_indexer(inds)
+        nin, nout = int(np.prod(sizes[j + 1:])), nrows * int(np.prod(sizes[:j]))
+        levels.append(lev)
+        codes.append(np.tile(np.repeat(c, nin), nout))
+        names.append(name)
+
+    # Assign expanded multi-index and return
+    out.index = pd.MultiIndex(levels=levels, codes=codes, names=names, verify_integrity=False)
+    return out
 
 
 def list_difference(l1, l2):
@@ -377,12 +409,30 @@ def expand_and_add(dfnew, dfref, prefix=''):
     :param dfnew: dataframe to be expanded and added
     :param dfref: reference dataframe
     '''
-    dfexp = expand_to_match(dfnew, dfref.index)
-    if isinstance(dfexp, pd.Series):
-        dfexp = dfexp.to_frame()
-    for k in dfexp:
+    # Check that new data index levels are a subset of the reference index levels, in the same order
+    if isinstance(dfnew, pd.Series):
+        dfnew = dfnew.to_frame()
+    newlevels = list(dfnew.index.names)
+    if any(k not in dfref.index.names for k in newlevels):
+        raise ValueError(
+            f'index levels of new data {newlevels} not all found in reference index {list(dfref.index.names)}')
+    refkeys = dfref.index.droplevel([k for k in dfref.index.names if k not in newlevels])
+    if list(refkeys.names) != newlevels:
+        raise ValueError(
+            f'the order of common index levels differ:\n - data: {newlevels}\n - reference index: {list(refkeys.names)}')
+
+    # Find position of each reference row in new data index (vectorized hash lookup)
+    if not dfnew.index.is_unique:
+        raise ValueError('cannot expand new data with duplicate index entries')
+    ipos = dfnew.index.get_indexer(refkeys)
+    if (ipos == -1).any():
+        missing = refkeys[ipos == -1].unique()
+        raise ValueError(f'{len(missing)} reference index key(s) not found in new data, e.g. {list(missing[:3])}')
+
+    # Add new data columns, assigned by position
+    for k in dfnew:
         key = f'{prefix}_{k}' if prefix else k
-        dfref[key] = dfexp[k]
+        dfref[key] = dfnew[k].values[ipos]
     return dfref
 
 
