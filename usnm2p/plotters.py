@@ -7043,7 +7043,7 @@ def add_regression_line(add_text=False, ytxt=.9, robust=False, ls='-', **kwargs)
 def plot_segagg_profiles(data, ykey=Label.DFF, col=Label.ISPTA, hue=None, marker=None, color=None, addavg=True,
                          palette=None, ls='-', tbounds=None, fps=None, col_PRF_mapper=None, col_DC_mapper=None, stimdur=None,
                          stimdelay=0, col_wrap=2, height=2, aspect=3, errorbar='se',
-                         stackhue=False):
+                         stackhue=False, col_order=None):
     ''' 
     Plot time-varying segment-aggregate profiles
 
@@ -7062,6 +7062,8 @@ def plot_segagg_profiles(data, ykey=Label.DFF, col=Label.ISPTA, hue=None, marker
         in order to plot detailed pulse patterns
     :param stimdur: stimulus duration (used to plot stimulus/pulses spans)
     :param stimdelay: stimulus onset delay (used to plot detailed pulse patterns)
+    :param col_order (optional): order of column values. Values absent from data are ignored.
+        If None, seaborn's default ordering is used.
     :return: matplotlib figure object
     '''
     s = f'plotting {ykey} time-varying profile per {col}'
@@ -7112,10 +7114,16 @@ def plot_segagg_profiles(data, ykey=Label.DFF, col=Label.ISPTA, hue=None, marker
                 groups = data[ykey].groupby(hue)
                 data.loc[:, ykey] = groups.transform(lambda x: (x - x.mean()) / x.std()) + groups.ngroup() * 3
 
+    # Restrict column order to values present in data (e.g. after subsetting)
+    if col_order is not None:
+        colvals = set(data.reset_index()[col].unique())
+        col_order = [v for v in col_order if v in colvals]
+
     # Create a FacetGrid to plot dFF profile per column
     g = sns.FacetGrid(
         data=data.reset_index(),
         col=col,
+        col_order=col_order,
         col_wrap=col_wrap,
         height=height,
         aspect=aspect,

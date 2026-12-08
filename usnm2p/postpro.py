@@ -564,7 +564,7 @@ def _resolve_group_param(param, gdict, pname):
 
 
 def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=None, tsub=None,
-                   t=None, verbose=True, name=None):
+                   t=None, rectify='max', verbose=True, name=None):
     '''
     Split continous fluorescence profile by pulse.
 
@@ -600,11 +600,23 @@ def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=
         series of the same length and order as y (e.g. a time column of the same dataframe). If provided,
         overrides the computation of sample times from the index (fidx, fps, tsub). Useful when sample
         timing differs across extra index dimensions (e.g. datasets with different scan settings).
+    :param rectify (optional): how to reference each pulse profile. One of:
+        - 'max' (default): subtract the maximum value within the pulse window. Robust to slow drifts,
+            but biased by noise: the expected maximum of noisy samples grows with noise amplitude,
+            which shifts profiles of noisy signals downward (e.g. small segments at high sampling rate).
+        - 'baseline': subtract the median of pre-pulse samples (negative pulse-relative times).
+            Unbiased w.r.t. noise, but relies on few samples per pulse (variance averages out across
+            pulses). Pulses without valid pre-pulse samples become NaN.
+        - None: no rectification
     :param verbose: whether to log process (default to True, unless in recursive call)
     :param name (optional): name to give to procesed fluorescence data. If None, the original name is used
-    :return: (*, pulse, pulse-relative time) indexed series of max-rectified fluorescence data,
+    :return: (*, pulse, pulse-relative time) indexed series of rectified fluorescence data,
         with negative pulse-relative times corresponding to pre-pulse baseline samples
     '''
+    # Check rectification mode
+    if rectify not in ('max', 'baseline', None):
+        raise ValueError(f'invalid rectification mode: "{rectify}" (must be "max", "baseline" or None)')
+
     # Check that data contains frame and intra-frame sample indexes
     if subkey is None:
         subkey = get_subframe_key(y.index)
@@ -642,7 +654,7 @@ def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=
                 DC=_resolve_group_param(DC, gdict, 'DC'),
                 tpre=_resolve_group_param(tpre, gdict, 'tpre'),
                 subkey=subkey, tsub=tsub, t=t[ipos] if t is not None else None,
-                verbose=False, name=name)
+                rectify=rectify, verbose=False, name=name)
         yout = pd.concat(yout, names=extradims)
         _check_samples_per_pulse(yout)
         return yout
@@ -689,6 +701,7 @@ def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=
     isstim = (tstim >= tbounds[0]) & (tstim < tbounds[1])
     if not isstim.any():
         raise ValueError('no samples found within stimulus window')
+    tall, yall = tstim, y.values.astype(float)  # (full profile, used for baseline extraction)
     tstim = tstim[isstim]
 
     # Compute pulse index, and relative time w.r.t pulse onset (negative for pre-pulse baseline samples)
@@ -703,10 +716,38 @@ def split_by_pulse(y, fidx, fps, dur, PRF, onset=0., DC=None, tpre=None, subkey=
         name=y.name if name is None else name
     ).sort_index()
 
-    # Max-rectify within-pulse profiles
-    if verbose:
-        logger.info('max-rectifying pulse profiles')
-    y = y.groupby(Label.PULSE).transform(lambda x: x - x.max())
+    # Rectify within-pulse profiles
+    if rectify == 'max':
+        if verbose:
+            logger.info('max-rectifying pulse profiles')
+        y = y.groupby(Label.PULSE).transform(lambda x: x - x.max())
+    elif rectify == 'baseline':
+        if verbose:
+            logger.info('baseline-rectifying pulse profiles (w.r.t. pre-pulse samples)')
+        # Sort valid samples of full profile by time
+        isvalid = ~np.isnan(yall)
+        isort = np.argsort(tall[isvalid])
+        ts, ys = tall[isvalid][isort], yall[isvalid][isort]
+        # Maximal look-back for fallback baseline sample: stim-off phase of PRI (if DC provided), or PRI
+        tlookback = toff if DC is not None else T
+        # For each pulse, compute baseline as median of valid samples within pre-pulse window,
+        # or (if none) as the last valid sample preceding pulse onset within look-back window
+        # (pre-pulse window being as short as 1 sampling interval, it can miss samples)
+        ybase = {}
+        for k in np.unique(ipulse):
+            tk = k * T
+            i0, i1 = np.searchsorted(ts, [tk - tpre, tk], side='left')
+            if i1 > i0:
+                ybase[k] = np.median(ys[i0:i1])
+            elif i1 > 0 and ts[i1 - 1] >= tk - tlookback:
+                ybase[k] = ys[i1 - 1]
+            else:
+                ybase[k] = np.nan
+        nmissing = int(np.isnan(list(ybase.values())).sum())
+        if nmissing > 0:
+            (logger.warning if verbose else logger.debug)(
+                f'no valid baseline sample for {nmissing}/{len(ybase)} pulses -> setting them to NaN')
+        y = y - y.index.get_level_values(Label.PULSE).map(ybase).values
 
     # Check temporal sampling of pulses
     if verbose:
