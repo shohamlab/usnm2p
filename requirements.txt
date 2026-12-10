@@ -22,4 +22,5 @@ lockfile
 diptest
 pandas>=2.0.0
 seaborn==0.12.2
+statannotations==0.6.0
 suite2p==0.10.2
