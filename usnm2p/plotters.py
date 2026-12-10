@@ -6234,7 +6234,7 @@ def plot_response_alignment(data, xkey, ykey, fit, sweepkey=Label.DC,
         
         # If fit successful, construct predictor function
         if popt is not None:
-            predfunc = lambda x: objfunc(x, *popt)
+            predfunc = get_fit_predictor(objfunc, popt, xref=xdata)
             predstr = f'{objfunc.__name__}: R2 = {r2:.2f}'
     
     # If no predictor function, use linear interpolation
@@ -7295,3 +7295,198 @@ def quantile_restricted_2D_histplot(data, x, y, qmin=0.001, qmax=0.999, **kwargs
         binrange=((x_low, x_high), (y_low, y_high)),
         **kwargs
     )
+
+# ---------------------------------------------------------------------------------------
+# Dose metric alignment analysis
+# ---------------------------------------------------------------------------------------
+
+def _get_dose_metric_palette(metrics):
+    ''' Color palette for candidate dose metrics '''
+    return dict(zip(metrics, sns.color_palette('tab10', len(metrics))))
+
+
+def _add_dose_exponent_refs(ax, metrics=DOSE_METRICS, fs=8):
+    ''' Add vertical reference lines at equivalent exponents of candidate dose metrics '''
+    nrefs = {}
+    for m in metrics:
+        nrefs.setdefault(DOSE_EXPONENTS[m], []).append(m.split(' ')[0])
+    for n, names in nrefs.items():
+        ax.axvline(n, c='silver', ls='--', lw=1, zorder=-1)
+        ax.text(n, 1.01, '/'.join(names), transform=ax.get_xaxis_transform(), 
+                ha='center', va='bottom', fontsize=fs, rotation=0)
+
+
+def plot_dose_exponent_estimates(res, ax=None, title=None, min_valid=.8, color='k', 
+                                 metrics=DOSE_METRICS, fs=10, xmax=8):
+    '''
+    Forest plot of equivalent exponent (n) estimates across methods: observed value 
+    (marker), bootstrap percentile CI (bar) and leave-one-out values (ticks)
+
+    :param res: dose alignment results dataframe (output of bootstrap_dose_alignment)
+    :param ax (optional): plotting axis
+    :param title (optional): axis title
+    :param min_valid: minimal fraction of valid bootstrap estimates to show a method
+        (iso-response estimates are undefined when response is out of DC sweep range)
+    :return: figure handle
+    '''
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(4, 3))
+    else:
+        fig = ax.get_figure()
+    sns.despine(ax=ax)
+    summary = summarize_dose_bootstrap(res).loc['n_hat'].droplevel('item')
+    summary = summary[summary['boot valid frac'] >= min_valid]
+    lbkey, ubkey = [k for k in summary.columns if k.startswith('CI')]
+    hasloo = 'loo' in res.index.unique('sample')
+    for i, (method, row) in enumerate(summary.iterrows()):
+        ax.plot([row[lbkey], row[ubkey]], [i, i], c=color, lw=2)
+        ax.plot(row['observed'], i, 'o', c=color, mfc='w', ms=6)
+        if hasloo:
+            loo = res.loc['loo', ('n_hat', method, '')].values
+            ax.plot(loo, np.full(loo.size, i + .25), '|', c=color, ms=5, alpha=.5)
+    ax.set_yticks(range(len(summary)))
+    ax.set_yticklabels(summary.index, fontsize=fs)
+    ax.set_ylim(len(summary) - .5, -.5)
+    ax.set_xlabel('equivalent exponent n  [dose = P^n · DC]', fontsize=fs)
+    ax.set_xlim(0, min(max(ax.get_xlim()[1], 5), xmax))
+    _add_dose_exponent_refs(ax, metrics=metrics, fs=fs - 2)
+    if title is not None:
+        ax.set_title(title, fontsize=fs + 1, pad=15)
+    return fig
+
+
+def plot_dose_exponent_profile(P, DC, mu, se, res=None, model='hill_decay', ngrid=None, 
+                               ax=None, title=None, color='k', metrics=DOSE_METRICS, fs=10):
+    '''
+    Plot chi2 profile of joint dose model fit as a function of the equivalent exponent n,
+    rescaled by the reduced chi2 of the best fit if > 1 (i.e. accounting for overdispersion).
+
+    :param P, DC, mu, se: run-level pressure, duty cycle, mean and SEM vectors
+    :param res (optional): bootstrap results, used to shade the bootstrap CI of n
+    :return: figure handle
+    '''
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(4, 3))
+    else:
+        fig = ax.get_figure()
+    sns.despine(ax=ax)
+    iDC, iP, _ = get_sweep_indexes(P, DC)
+    ifit = np.unique(np.r_[iDC, iP])
+    profile = profile_dose_exponent(P[ifit], DC[ifit], mu[ifit], se[ifit], ngrid=ngrid, model=model)
+    free = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model)
+    dof = free['npts'] - free['nparams']
+    scale = max(free['chi2'] / dof, 1.) if dof > 0 else 1.
+    dchi2 = (profile - min(profile.min(), free['chi2'])) / scale
+    ax.plot(dchi2.index, dchi2.values, c=color)
+    for thr, ls in zip([1., 3.84], [':', '--']):
+        ax.axhline(thr, c='k', ls=ls, lw=.8)
+    if res is not None:
+        boot = res.loc['boot', ('n_hat', f'joint {model}', '')].dropna()
+        ax.axvspan(*boot.quantile([.025, .975]).values, fc=color, alpha=.15, label='bootstrap 95% CI')
+        ax.legend(frameon=False, fontsize=fs - 2, loc='upper right')
+    ax.set_ylim(0, max(10, min(dchi2.max(), 30)))
+    ax.set_xlabel('equivalent exponent n', fontsize=fs)
+    ax.set_ylabel(f'Δχ² / max(χ²_red, 1)\n(χ²_red = {free["chi2"] / dof:.2f})', fontsize=fs)
+    _add_dose_exponent_refs(ax, metrics=metrics, fs=fs - 2)
+    if title is not None:
+        ax.set_title(title, fontsize=fs + 1, pad=15)
+    return fig
+
+
+def plot_metric_contrasts(res, ref=Label.ISPTA, axes=None, title=None, fs=10, height=3.5):
+    '''
+    Forest plots of paired alignment error contrasts (delta_metric - delta_ref) across 
+    predictors (rows), with one panel per error definition: observed value (marker) and 
+    bootstrap 95% CI (bar), with bootstrap win rate of the reference metric annotated on 
+    the right. Positive contrasts favor the reference metric.
+
+    :param res: dose alignment results dataframe (output of bootstrap_dose_alignment)
+    :param axes (optional): list of axes (one per error definition)
+    :return: figure handle
+    '''
+    contrasts = get_metric_contrasts(res, ref=ref)
+    winrates = get_metric_win_rates(res)
+    methods = contrasts.columns.unique('method')
+    kinds = list(dict.fromkeys(m.split('|')[0] for m in methods))
+    errs = list(dict.fromkeys(m.split('|')[1] for m in methods))
+    others = contrasts.columns.unique('metric')
+    palette = _get_dose_metric_palette(list(others))
+    refname = ref.split(' ')[0]
+    if axes is None:
+        fig, axes = plt.subplots(1, len(errs), figsize=(height * 1.1 * len(errs), height), sharey=True)
+    else:
+        fig = axes[0].get_figure()
+    axes = np.atleast_1d(axes)
+    dy = np.linspace(-.15, .15, len(others))
+    for ax, err in zip(axes, errs):
+        sns.despine(ax=ax)
+        for i, kind in enumerate(kinds):
+            method = f'{kind}|{err}'
+            if method not in methods:
+                continue
+            for j, m in enumerate(others):
+                obs = contrasts.loc['observed', (method, m)].iloc[0]
+                boot = contrasts.loc['boot', (method, m)].dropna()
+                if boot.empty:
+                    continue
+                lb, ub = boot.quantile([.025, .975]).values
+                ax.plot([lb, ub], [i + dy[j]] * 2, c=palette[m], lw=2)
+                ax.plot(obs, i + dy[j], 'o', c=palette[m], mfc='w', ms=5, 
+                        label=f'δ({m.split(" ")[0]}) - δ({refname})' if i == 0 else None)
+            if method in winrates.index:
+                ax.text(1.02, i, f'{winrates.loc[method, ref] * 100:.0f}%', 
+                        transform=ax.get_yaxis_transform(), va='center', fontsize=fs - 2)
+        ax.text(1.02, -.9, f'P({refname}\nwins)', transform=ax.get_yaxis_transform(), 
+                va='center', fontsize=fs - 3)
+        ax.axvline(0, c='k', lw=1)
+        ax.set_title(f'error: {err}', fontsize=fs)
+        ax.set_xlabel('contrast (> 0 favors ref.)', fontsize=fs)
+    axes[0].set_yticks(range(len(kinds)))
+    axes[0].set_yticklabels([f'{k} predictor' for k in kinds], fontsize=fs)
+    axes[0].set_ylim(len(kinds) - .5, -1.3)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, frameon=False, fontsize=fs - 1, loc='upper center', 
+               ncol=len(labels), bbox_to_anchor=(.5, 0))
+    if title is not None:
+        fig.suptitle(title, fontsize=fs + 1, y=1.03)
+    return fig
+
+
+def plot_dose_alignment_residuals(P, DC, mu, se, fit=None, kind='fit', metrics=DOSE_METRICS, 
+                                  ax=None, title=None, ylabel=None, fs=10):
+    '''
+    Plot residuals of P sweep data w.r.t. DC sweep predictor, for each dose metric, 
+    on a linear pressure axis. Systematic same-sign residuals indicate misalignment.
+
+    :param P, DC, mu, se: run-level pressure, duty cycle, mean and SEM vectors
+    :param fit: line-specific fit function key (used if kind == "fit")
+    :param kind: predictor kind
+    :return: figure handle
+    '''
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(4, 3))
+    else:
+        fig = ax.get_figure()
+    sns.despine(ax=ax)
+    iDC, iP, shared = get_sweep_indexes(P, DC)
+    palette = _get_dose_metric_palette(metrics)
+    dx = np.linspace(-.012, .012, len(metrics))
+    for j, m in enumerate(metrics):
+        x = get_dose_coordinates(P, DC, metric=m)
+        try:
+            pred = make_dose_predictor(x[iDC], mu[iDC], kind, fit=fit)
+        except (ValueError, RuntimeError) as e:
+            logger.warning(f'{m}: {e}')
+            continue
+        r = mu[iP] - pred(x[iP])
+        ax.errorbar(P[iP] + dx[j], r, yerr=se[iP], fmt='o-', ms=4, lw=1, c=palette[m], 
+                    label=m.split(' ')[0])
+        # Points shared with DC sweep (used for fitting) shown as open markers
+        ax.plot(P[iP][shared] + dx[j], r[shared], 'o', ms=4, c=palette[m], mfc='w', zorder=3)
+    ax.axhline(0, c='k', lw=1)
+    ax.set_xlabel(Label.P, fontsize=fs)
+    ax.set_ylabel(ylabel if ylabel is not None else 'P sweep residual', fontsize=fs)
+    ax.legend(frameon=False, fontsize=fs - 2)
+    if title is not None:
+        ax.set_title(title, fontsize=fs + 1)
+    return fig

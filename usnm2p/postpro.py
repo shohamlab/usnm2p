@@ -6,6 +6,8 @@
 
 ''' Collection of utilities to process fluorescence signals outputed by suite2p. '''
 
+import logging
+import warnings
 from collections import Counter
 from itertools import combinations
 import numpy as np
@@ -4804,7 +4806,8 @@ def compute_predictor(*args, **kwargs):
     called with optimal fit parameters
     '''
     popt, pcov, r2, objfunc = compute_fit(*args, **kwargs)
-    return lambda x: objfunc(x, *popt)
+    xdata = kwargs.get('xdata', args[0] if len(args) > 0 else None)
+    return get_fit_predictor(objfunc, popt, xref=xdata)
 
 
 def get_fit_table(Pfit='poly2', exclude=None):
@@ -5915,3 +5918,506 @@ def fit_raster_artifact(y, yb, fidx, npre=3, nharmonics=5, time_df=20, ridge=1e-
         index=y.index,
         name=f'{y.name} predicted scan artifact',
     )
+
+# ---------------------------------------------------------------------------------------
+# Dose metric alignment analysis
+# ---------------------------------------------------------------------------------------
+# Rationale: with a two-sweep design (P sweep at fixed DC, DC sweep at fixed P), a dose metric 
+# of the form P^a * DC^b is only identifiable up to monotonic transforms, i.e. only the ratio 
+# n = a / b is constrained by the data. Candidate metrics therefore map onto an "equivalent 
+# exponent" n of the normalized dose (P / Pref)^n * DC, and metrics sharing the same n 
+# (e.g. I_SPTA and P_SPTRMS) cannot be discriminated by this design. The functions below
+# estimate n continuously and quantify the robustness of the metric ranking to the choice of 
+# predictor function, error definition and dataset sampling.
+
+# Equivalent exponent n of the normalized dose (P / Pref)^n * DC for each candidate metric
+DOSE_EXPONENTS = {
+    Label.PSPTA: 1.,    # P * DC
+    Label.PSPTRMS: 2.,  # P * sqrt(DC) = (P^2 * DC)^1/2
+    Label.ISPTA: 2.,    # P^2 * DC
+    Label.ISPTRMS: 4.,  # P^2 * sqrt(DC) = (P^4 * DC)^1/2
+}
+
+# Default candidate metrics, predictor kinds and alignment error definitions
+DOSE_METRICS = (Label.PSPTA, Label.ISPTA, Label.ISPTRMS)
+DOSE_PREDICTORS = ('fit', 'hill_decay', 'pchip', 'linear')
+DOSE_NONPARAM_PREDICTORS = ('pchip', 'linear')
+DOSE_ERRORS = ('sem', 'sem_noshared', 'rmse_rel')
+DOSE_NGRID = np.round(np.arange(.5, 6.01, .1), 2)
+
+
+def get_perdataset_stats(data, ykeys, hue=Label.ROI_RESP_TYPE, add_global=True):
+    '''
+    Compute per-dataset, per-run ROI-average statistics of output variables, i.e. the
+    intermediate step of the ROI-weighted cross-dataset average computed by
+    get_crossdataset_average. Saving these enables dataset-level resampling downstream.
+
+    :param data: multi-indexed (dataset, ROI, run) trial-aggregated stats dataframe
+    :param ykeys: output variable(s)
+    :param hue: categorical column by which to split ROIs (default: responder type)
+    :param add_global: whether to add an "all" category pooling all ROIs
+    :return: (hue, dataset, run)-indexed dataframe with P, DC, ROI count, and mean and SEM 
+        (across ROIs) of each output variable
+    '''
+    ykeys = as_iterable(ykeys)
+
+    def agg(df):
+        gby = df.groupby([Label.DATASET, Label.RUN])
+        out = gby[[Label.P, Label.DC]].first()
+        out[Label.ROI_COUNT] = (df
+            .reset_index(Label.ROI)
+            .groupby([Label.DATASET, Label.RUN])[Label.ROI]
+            .nunique())
+        for yk in ykeys:
+            mu_key, sem_key = get_propagg_keys(yk)
+            out[mu_key] = gby[yk].mean()
+            out[sem_key] = gby[yk].sem()
+        return out
+
+    parts = {}
+    if hue is not None:
+        for k, gdata in data.groupby(hue):
+            parts[k] = agg(gdata)
+    if hue is None or add_global:
+        parts['all'] = agg(data)
+    return pd.concat(parts, names=[hue if hue is not None else 'group'])
+
+
+def get_mouse_id(dataset):
+    ''' Extract mouse identifier (date_mouse) from dataset ID (date_mouse_region...) '''
+    return '_'.join(dataset.split('_')[:2])
+
+
+def get_dataset_arrays(pdstats, ykey):
+    '''
+    Reshape per-dataset stats of a single line and ROI category into (dataset x run) arrays
+
+    :param pdstats: (dataset, run)-indexed per-dataset stats dataframe
+    :param ykey: output variable
+    :return: dictionary with run-level P and DC vectors, (ndatasets x nruns) arrays of 
+        ROI-average means and ROI counts, dataset and run labels
+    '''
+    mu_key, _ = get_propagg_keys(ykey)
+    nuniq = pdstats[[Label.P, Label.DC]].groupby(Label.RUN).nunique()
+    if (nuniq > 1).any().any():
+        raise ValueError('inconsistent (P, DC) parameters across datasets for identical run index')
+    M = pdstats[mu_key].unstack(Label.RUN)
+    C = pdstats[Label.ROI_COUNT].unstack(Label.RUN).reindex_like(M)
+    C = C.where(M.notna(), 0.).fillna(0.)
+    params = pdstats[[Label.P, Label.DC]].groupby(Label.RUN).first().loc[M.columns]
+    return dict(
+        P=params[Label.P].values.astype(float), 
+        DC=params[Label.DC].values.astype(float),
+        M=M.values.astype(float), 
+        C=C.values.astype(float),
+        datasets=M.index.values, 
+        runs=M.columns.values
+    )
+
+
+def aggregate_dataset_arrays(M, C, idx=None):
+    '''
+    Compute ROI-weighted cross-dataset mean and inter-dataset SEM for each run
+    (same estimator as get_crossdataset_average with weighted=True and errprop='inter')
+
+    :param M: (ndatasets x nruns) array of per-dataset ROI-average values
+    :param C: (ndatasets x nruns) array of per-dataset ROI counts
+    :param idx (optional): dataset indexes to aggregate (may contain repeats, for resampling)
+    :return: 2-tuple with mean and SEM vectors
+    '''
+    if idx is not None:
+        M, C = M[idx], C[idx]
+    valid = ~np.isnan(M)
+    W = np.where(valid, C, 0.)
+    mu = np.sum(W * np.nan_to_num(M), axis=0) / W.sum(axis=0)
+    sem = np.nanstd(M, axis=0, ddof=1) / np.sqrt(valid.sum(axis=0))
+    return mu, sem
+
+
+def get_sweep_indexes(P, DC, p_ref=P_REF, dc_ref=DC_REF):
+    '''
+    Get run indexes of DC and P sweeps
+
+    :param P: run-level pressure vector (MPa)
+    :param DC: run-level duty cycle vector (%)
+    :return: 3-tuple with:
+        - DC sweep indexes (P = Pref, plus P = 0 run used as DC = 0 anchor), sorted by DC
+        - P sweep indexes (DC = DCref), sorted by P
+        - boolean mask of P sweep points shared with the DC sweep (P = 0 and P = Pref)
+    '''
+    i0 = np.where(P == 0)[0]
+    iDC = np.where(np.isclose(P, p_ref))[0]
+    iDC = np.r_[i0, iDC[np.argsort(DC[iDC])]]
+    iP = np.where(np.isclose(DC, dc_ref))[0]
+    iP = iP[np.argsort(P[iP])]
+    shared = np.isin(iP, iDC)
+    return iDC, iP, shared
+
+
+def get_dose_coordinates(P, DC, metric=None, n=None):
+    '''
+    Project (P, DC) conditions onto a dose axis, either for a given metric 
+    or for a normalized dose (P / Pref)^n * DC (in fraction)
+
+    :param P: pressure (MPa)
+    :param DC: duty cycle (%)
+    :param metric: dose metric key
+    :param n: equivalent exponent (used if metric is None)
+    :return: dose vector
+    '''
+    P, DC = np.asarray(P, dtype=float), np.asarray(DC, dtype=float)
+    if metric is None:
+        return (P / P_REF) ** n * DC * 1e-2
+    return np.asarray(get_dose_metric(P, DC, metric), dtype=float)
+
+
+def make_dose_predictor(x, y, kind, fit=None):
+    '''
+    Construct a predictor of the output variable along a dose axis, from reference data
+
+    :param x: reference dose vector
+    :param y: reference output vector
+    :param kind: predictor type: "fit" (fit function specified by the fit argument), 
+        any key of the fit functions dictionary (e.g. "hill_decay"), or a non-parametric
+        interpolant ("pchip" or "linear", with constant extrapolation)
+    :param fit: fit function key (used if kind == "fit")
+    :return: predictor function
+    '''
+    from scipy.interpolate import PchipInterpolator
+    order = np.argsort(x)
+    x, y = np.asarray(x)[order], np.asarray(y)[order]
+    if kind in DOSE_NONPARAM_PREDICTORS:
+        if kind == 'pchip':
+            interp = PchipInterpolator(x, y, extrapolate=False)
+        else:
+            interp = interp1d(x, y, kind='linear')
+        return lambda xx: interp(np.clip(xx, x[0], x[-1]))
+    fitkind = fit if kind == 'fit' else kind
+    if fitkind is None:
+        raise ValueError('fit function must be provided for "fit" predictor')
+    popt, _, _, objfunc = compute_fit(x, y, fitkind)
+    return get_fit_predictor(objfunc, popt, xref=x)
+
+
+def compute_alignment_errors(y, ypred, s, shared, yrange):
+    '''
+    Compute alignment errors between data and predictions
+
+    :param y: data vector
+    :param ypred: predicted vector
+    :param s: data SEM vector
+    :param shared: boolean mask of points excluded for the "sem_noshared" error
+    :param yrange: range of reference output, used to normalize the "rmse_rel" error
+    :return: dictionary of errors:
+        - sem: mean SEM-normalized absolute error (as in plot_response_alignment)
+        - sem_noshared: same, excluding points shared with the reference sweep
+        - rmse_rel: root mean squared error normalized by reference output range
+    '''
+    r = y - ypred
+    z = np.abs(r / s)
+    return {
+        'sem': np.mean(z),
+        'sem_noshared': np.mean(z[~shared]),
+        'rmse_rel': np.sqrt(np.mean(r**2)) / yrange,
+    }
+
+
+def _floor_sem(s, rel=.1):
+    ''' Floor SEM vector to a fraction of its median, to avoid exploding weights '''
+    s = np.asarray(s, dtype=float)
+    floor = rel * np.nanmedian(s)
+    return np.where(np.isfinite(s) & (s > floor), s, floor)
+
+
+def fit_joint_dose_model(P, DC, y, s, model='hill_decay', n=None, n_bounds=(.25, 8.), 
+                         n0s=(1., 2., 4.)):
+    '''
+    Fit a single dose-response function y = f((P / Pref)^n * DC) jointly to all conditions 
+    (i.e. both sweeps), weighted by SEMs, either at fixed n or with n as a free parameter.
+
+    :param P, DC, y, s: condition-level pressure, duty cycle, mean and SEM vectors
+    :param model: fit function key (default: Hill function with exponential decay)
+    :param n: fixed equivalent exponent (if None, n is fitted)
+    :param n_bounds: bounds on n (if fitted)
+    :param n0s: initial guesses for n (multi-start, if fitted)
+    :return: dictionary with n, chi2, number of points, number of parameters, and parameters
+    '''
+    objfunc, initfunc, boundsfunc = get_fit_functions(model)
+    s = _floor_sem(s)
+    best = dict(n=np.nan, chi2=np.inf, npts=len(y), popt=None, nparams=np.nan)
+    starts = [n] if n is not None else list(n0s)
+    for n0 in starts:
+        x0 = get_dose_coordinates(P, DC, n=n0)
+        p0 = list(initfunc(x0, y))
+        lb, ub = boundsfunc(x0, y)
+        lb, ub = list(lb), list(ub)
+        # Multi-start over half-activation dose
+        for qK in (.25, .5, .75):
+            p0[2] = np.quantile(x0[x0 > 0], qK)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    if n is not None:
+                        popt, _ = curve_fit(
+                            objfunc, x0, y, p0, sigma=s, bounds=(lb, ub), maxfev=20000)
+                        ypred = objfunc(x0, *popt)
+                        nfit = n
+                    else:
+                        f = lambda PD, *p: objfunc(
+                            get_dose_coordinates(PD[0], PD[1], n=p[-1]), *p[:-1])
+                        popt, _ = curve_fit(
+                            f, np.vstack((P, DC)), y, p0 + [n0], sigma=s, 
+                            bounds=(lb + [n_bounds[0]], ub + [n_bounds[1]]), maxfev=20000)
+                        ypred = f(np.vstack((P, DC)), *popt)
+                        nfit = popt[-1]
+            except (RuntimeError, ValueError):
+                continue
+            chi2 = np.sum(((y - ypred) / s) ** 2)
+            if chi2 < best['chi2']:
+                best = dict(n=nfit, chi2=chi2, npts=len(y), popt=popt, nparams=len(popt))
+    return best
+
+
+def profile_dose_exponent(P, DC, y, s, ngrid=None, model='hill_decay'):
+    '''
+    Compute chi2 profile of joint dose model fit across a grid of fixed equivalent exponents
+
+    :return: chi2 series indexed by n
+    '''
+    if ngrid is None:
+        ngrid = DOSE_NGRID
+    chi2 = [fit_joint_dose_model(P, DC, y, s, model=model, n=n)['chi2'] for n in ngrid]
+    return pd.Series(chi2, index=pd.Index(ngrid, name='n'), name='chi2')
+
+
+def get_isoresponse_exponents(P, DC, y, iDC, iP, p_ref=P_REF, dc_ref=DC_REF):
+    '''
+    Model-free estimate of the equivalent exponent n: for each intermediate P sweep point,
+    find the duty cycle yielding the same response on the (rising part of the) DC sweep,
+    and solve DC_eq = DCref * (P / Pref)^n for n.
+
+    :return: series of n estimates indexed by pressure (NaN if response out of DC sweep range)
+    '''
+    DCeff = np.where(P == 0, 0., DC)  # P = 0 run serves as DC = 0 anchor
+    yd, dcd = y[iDC], DCeff[iDC]
+    k = np.argmax(yd) + 1
+    yd, dcd = np.maximum.accumulate(yd[:k]), dcd[:k]
+    isinc = np.r_[True, np.diff(yd) > 0]
+    yd, dcd = yd[isinc], dcd[isinc]
+    out = {}
+    for i in iP:
+        if not (0 < P[i] < p_ref):
+            continue
+        if len(yd) < 2 or y[i] <= yd[0] or y[i] >= yd[-1]:
+            out[P[i]] = np.nan
+            continue
+        dceq = np.interp(y[i], yd, dcd)
+        out[P[i]] = np.log(dceq / dc_ref) / np.log(P[i] / p_ref) if dceq > 0 else np.nan
+    return pd.Series(out, name='n', dtype=float)
+
+
+def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=DOSE_PREDICTORS, 
+                           model='hill_decay', ngrid=None, p_ref=P_REF, dc_ref=DC_REF):
+    '''
+    Run the full set of dose alignment analyses on a single set of condition-level 
+    (mean, SEM) data.
+
+    :param P, DC, mu, se: run-level pressure, duty cycle, mean and SEM vectors
+    :param fit: line-specific fit function key used for "fit" predictor
+    :param metrics: candidate dose metrics
+    :param kinds: predictor kinds for DC sweep -> P sweep alignment
+    :param model: function used for joint dose model fit
+    :param ngrid: grid of equivalent exponents for non-parametric alignment scans
+    :return: series indexed by (quantity, method, item), with:
+        - ("delta", "<predictor>|<error>", metric): alignment errors per metric
+        - ("n_hat", "joint <model>", ""): equivalent exponent from joint fit (free n)
+        - ("dchi2", "joint <model>", "n=<n>"): chi2 increase at fixed n of each metric
+        - ("redchi2", "joint <model>", ""): reduced chi2 of joint fit (free n)
+        - ("n_hat", "argmin <predictor>", ""): n minimizing SEM-normalized alignment error 
+          with non-parametric predictors
+        - ("n_hat", "iso P=<P>", ""): model-free iso-response exponents
+    '''
+    if ngrid is None:
+        ngrid = DOSE_NGRID
+    iDC, iP, shared = get_sweep_indexes(P, DC, p_ref=p_ref, dc_ref=dc_ref)
+    se_P = _floor_sem(se)[iP]
+    yrange = np.ptp(mu[iDC])
+    out = {}
+
+    # Alignment errors of DC sweep predictor evaluated on P sweep, per metric and predictor
+    for metric in metrics:
+        x = get_dose_coordinates(P, DC, metric=metric)
+        for kind in kinds:
+            try:
+                pred = make_dose_predictor(x[iDC], mu[iDC], kind, fit=fit)
+                errs = compute_alignment_errors(mu[iP], pred(x[iP]), se_P, shared, yrange)
+            except (ValueError, RuntimeError, TypeError):
+                errs = {k: np.nan for k in DOSE_ERRORS}
+            for errkey, val in errs.items():
+                out[('delta', f'{kind}|{errkey}', metric)] = val
+
+    # Joint fit with free exponent, and chi2 penalty at each metric's exponent
+    jkey = f'joint {model}'
+    ifit = np.unique(np.r_[iDC, iP])
+    free = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model)
+    out[('n_hat', jkey, '')] = free['n']
+    dof = free['npts'] - free['nparams']
+    out[('redchi2', jkey, '')] = free['chi2'] / dof if dof > 0 else np.nan
+    for n in sorted(set(DOSE_EXPONENTS[m] for m in metrics)):
+        fixed = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model, n=n)
+        out[('dchi2', jkey, f'n={n:g}')] = fixed['chi2'] - free['chi2']
+
+    # Exponent minimizing alignment error with non-parametric predictors
+    for kind in DOSE_NONPARAM_PREDICTORS:
+        errs = []
+        for n in ngrid:
+            x = get_dose_coordinates(P, DC, n=n)
+            pred = make_dose_predictor(x[iDC], mu[iDC], kind)
+            errs.append(compute_alignment_errors(mu[iP], pred(x[iP]), se_P, shared, yrange)['sem'])
+        out[('n_hat', f'argmin {kind}', '')] = ngrid[np.nanargmin(errs)] if np.any(np.isfinite(errs)) else np.nan
+
+    # Model-free iso-response exponents
+    for Pval, n in get_isoresponse_exponents(P, DC, mu, iDC, iP, p_ref=p_ref, dc_ref=dc_ref).items():
+        out[('n_hat', f'iso P={Pval:g}', '')] = n
+
+    s = pd.Series(out, dtype=float)
+    s.index.names = ['quantity', 'method', 'item']
+    return s
+
+
+def _analyze_dose_alignment_quiet(*args, **kwargs):
+    ''' Run analyze_dose_alignment with logging and warnings silenced '''
+    level = logger.level
+    logger.setLevel(logging.ERROR)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            return analyze_dose_alignment(*args, **kwargs)
+    finally:
+        logger.setLevel(level)
+
+
+def bootstrap_dose_alignment(pdstats, ykey, nboot=500, resample='dataset', loo=True, 
+                             seed=0, n_jobs=1, **kwargs):
+    '''
+    Assess robustness of dose alignment analyses by resampling datasets (or mice) with 
+    replacement, recomputing the ROI-weighted cross-dataset average and re-running all 
+    analyses on each draw. Resampling whole datasets preserves the correlation between 
+    conditions recorded in the same field of view, and therefore keeps metric comparisons paired.
+
+    :param pdstats: (dataset, run)-indexed per-dataset stats of a single line & ROI category
+    :param ykey: output variable
+    :param nboot: number of bootstrap draws
+    :param resample: resampling unit: "dataset" or "mouse" (cluster bootstrap)
+    :param loo: whether to also run leave-one-unit-out analyses
+    :param seed: random seed
+    :param n_jobs: number of parallel jobs (joblib)
+    :param kwargs: additional arguments passed to analyze_dose_alignment
+    :return: dataframe of analysis results, indexed by (sample type, sample ID), with 
+        sample type in ("observed", "boot", "loo")
+    '''
+    arr = get_dataset_arrays(pdstats, ykey)
+    P, DC, M, C = arr['P'], arr['DC'], arr['M'], arr['C']
+    datasets = arr['datasets']
+    if resample == 'dataset':
+        units = datasets
+    elif resample == 'mouse':
+        units = np.array([get_mouse_id(d) for d in datasets])
+    else:
+        raise ValueError(f'invalid resampling unit: "{resample}"')
+    uunits = np.unique(units)
+    unit_idxs = {u: np.where(units == u)[0] for u in uunits}
+
+    # Construct dataset index sets for each sample
+    rng = np.random.default_rng(seed)
+    samples = {('observed', 0): None}
+    for b in range(nboot):
+        draw = rng.choice(uunits, size=uunits.size, replace=True)
+        samples[('boot', b)] = np.concatenate([unit_idxs[u] for u in draw])
+    if loo:
+        for u in uunits:
+            samples[('loo', u)] = np.where(units != u)[0]
+    
+    logger.info(
+        f'running dose alignment analyses on {len(samples)} samples '
+        f'({nboot} {resample}-level bootstrap draws{", leave-one-out" if loo else ""}) '
+        f'from {len(datasets)} datasets ({uunits.size} {resample} units)...')
+
+    def run(idx):
+        mu, se = aggregate_dataset_arrays(M, C, idx=idx)
+        return _analyze_dose_alignment_quiet(P, DC, mu, se, **kwargs)
+
+    if n_jobs == 1:
+        results = [run(idx) for idx in tqdm(samples.values())]
+    else:
+        from joblib import Parallel, delayed
+        results = Parallel(n_jobs=n_jobs)(delayed(run)(idx) for idx in samples.values())
+    
+    res = pd.concat(results, axis=1, keys=list(samples.keys())).T
+    res.index.names = ['sample', 'sample ID']
+    return res
+
+
+def get_metric_win_rates(res, sample='boot'):
+    '''
+    Compute the fraction of samples in which each metric yields the lowest alignment error,
+    for each (predictor, error) method
+
+    :param res: dose alignment results dataframe (output of bootstrap_dose_alignment)
+    :return: (method x metric) dataframe of win rates
+    '''
+    delta = res.loc[sample, 'delta']
+    rates = {}
+    for method in delta.columns.unique('method'):
+        d = delta[method].dropna(how='any')
+        if len(d) == 0:
+            continue
+        winners = d.idxmin(axis=1)
+        rates[method] = winners.value_counts(normalize=True).reindex(d.columns, fill_value=0.)
+    rates = pd.DataFrame(rates).T
+    rates.index.name = 'method'
+    rates.columns.name = 'metric'
+    return rates
+
+
+def get_metric_contrasts(res, ref=Label.ISPTA):
+    '''
+    Compute paired alignment error differences (delta_metric - delta_ref) for each 
+    sample, method and alternative metric (positive values favor the reference metric)
+
+    :return: dataframe of contrasts with (method, metric) columns
+    '''
+    delta = res['delta']
+    out = {}
+    for method in delta.columns.unique('method'):
+        d = delta[method]
+        for m in d.columns:
+            if m != ref:
+                out[(method, m)] = d[m] - d[ref]
+    out = pd.DataFrame(out)
+    out.columns.names = ['method', 'metric']
+    return out
+
+
+def summarize_dose_bootstrap(res, ci=.95):
+    '''
+    Summarize dose alignment bootstrap results: observed value, bootstrap median and 
+    percentile confidence interval, and leave-one-out range, for each quantity
+
+    :return: summary dataframe
+    '''
+    alpha = (1 - ci) / 2
+    obs = res.loc['observed'].iloc[0]
+    boot = res.loc['boot']
+    summary = pd.DataFrame({
+        'observed': obs,
+        'boot median': boot.median(),
+        f'CI{ci * 100:.0f} lb': boot.quantile(alpha),
+        f'CI{ci * 100:.0f} ub': boot.quantile(1 - alpha),
+        'boot valid frac': boot.notna().mean(),
+    })
+    if 'loo' in res.index.unique('sample'):
+        loo = res.loc['loo']
+        summary['LOO min'] = loo.min()
+        summary['LOO max'] = loo.max()
+    return summary

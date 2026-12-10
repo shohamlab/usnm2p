@@ -1361,6 +1361,39 @@ def load_lineagg_data(dirpath, errprop='intra'):
     return stats, counts
 
 
+def load_perdataset_data(dirpath, suffix='_perdataset.csv'):
+    '''
+    Load per-dataset ROI-average stats (saved by mouseline analysis notebook) for multiple mouse lines
+
+    :param dirpath: path to input directory, or dictionary of (line: input directory) paths
+    :param suffix: file name suffix
+    :return: (line, responder type, dataset, run)-indexed stats dataframe
+    '''
+    # Gather (line, file path) pairs
+    if isinstance(dirpath, dict):
+        fpaths = {line: os.path.join(d, f'{line}{suffix}') for line, d in dirpath.items()}
+    else:
+        fpaths = {
+            os.path.basename(fp)[:-len(suffix)]: fp
+            for fp in natsorted(glob.glob(os.path.join(dirpath, f'*{suffix}')))}
+
+    # Load available files
+    data = {}
+    for line, fpath in fpaths.items():
+        if not os.path.isfile(fpath):
+            logger.warning(f'"{fpath}" not found')
+            continue
+        logger.info(f'loading {line} per-dataset data from {fpath}')
+        data[line] = pd.read_csv(fpath, index_col=[0, 1, 2])
+    if len(data) == 0:
+        raise ValueError('no per-dataset data found')
+
+    # Concatenate and return
+    out = pd.concat(data, names=[Label.LINE])
+    logger.info(f'per-dataset data successfully loaded for lines {list(data.keys())}')
+    return out
+
+
 def extract_reference_distribution(fpath, projfunc, verbose=True):
     '''
     Extract pixel intensity distribution from reference image of a TIF file.

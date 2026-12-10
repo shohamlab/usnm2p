@@ -1377,9 +1377,89 @@ def corrected(func, ref='mean'):
 
         # Correct output and return
         return y - corrfunc(y)
-    
+
+    # Expose correction function, so that predictors can freeze the correction offset
+    # on a reference input range (see get_fit_predictor). Without it, the offset depends
+    # on whichever vector the function is evaluated on.
+    wrapper.corrfunc = corrfunc
+
     # Return modified function
     return wrapper
+
+
+def get_fit_predictor(objfunc, popt, xref=None):
+    '''
+    Construct a predictor function from a fit function and its optimal parameters.
+
+    For "corrected" fit functions (whose output is offset by a statistic of the output
+    over the evaluation vector), the offset is frozen to its value over a reference input
+    range (typically the fitted data range), so that predictions do not depend on the
+    evaluation vector.
+
+    :param objfunc: fit function
+    :param popt: optimal fit parameters
+    :param xref (optional): reference input range used to freeze the correction offset
+    :return: predictor function
+    '''
+    corrfunc = getattr(objfunc, 'corrfunc', None)
+    if corrfunc is None or xref is None:
+        return lambda x: objfunc(x, *popt)
+    rawfunc = objfunc.__wrapped__
+    yoffset = corrfunc(rawfunc(np.asarray(xref), *popt))
+    return lambda x: rawfunc(np.asarray(x), *popt) - yoffset
+
+
+def hill(x, y0, A, K, h):
+    '''
+    Hill function with vertical offset
+
+    :param x: input value(s) (>= 0)
+    :param y0: vertical offset
+    :param A: amplitude
+    :param K: half-activation input
+    :param h: Hill coefficient
+    :return: output value(s)
+    '''
+    xh = np.power(np.maximum(x, 0), h)
+    return y0 + A * xh / (np.power(K, h) + xh)
+
+
+def hill_decay(x, y0, A, K, h, r):
+    '''
+    Hill function multiplied by an exponential decay (for non-monotonic dependencies)
+
+    :param x: input value(s) (>= 0)
+    :param y0: vertical offset
+    :param A: amplitude
+    :param K: half-activation input
+    :param h: Hill coefficient
+    :param r: exponential decay rate
+    :return: output value(s)
+    '''
+    return hill(x, 0, A, K, h) * np.exp(-r * np.maximum(x, 0)) + y0
+
+
+def get_hill_params(x, y):
+    ''' Initial guess for Hill fit parameters '''
+    x, y = np.asarray(x), np.asarray(y)
+    xpos = x[x > 0]
+    return [y.min(), np.ptp(y), np.median(xpos) if xpos.size else 1., 2.]
+
+
+def get_hill_bounds(x, y):
+    ''' Bounds for Hill fit parameters '''
+    return ([-np.inf, 0, 1e-9, .3], [np.inf, np.inf, np.inf, 20.])
+
+
+def get_hill_decay_params(x, y):
+    ''' Initial guess for Hill-decay fit parameters '''
+    return get_hill_params(x, y) + [.1 / np.ptp(x)]
+
+
+def get_hill_decay_bounds(x, y):
+    ''' Bounds for Hill-decay fit parameters '''
+    lb, ub = get_hill_bounds(x, y)
+    return (lb + [0], ub + [np.inf])
 
 
 fit_functions_dict = {
@@ -1392,6 +1472,8 @@ fit_functions_dict = {
     'biexponential': (biexponential, get_biexponential_params),
     'threshold_linear': (threshold_linear, get_threshold_linear_params, get_threshold_linear_bounds),
     'linear_nointercept': (linear_nointercept, get_linear_nointercept_params),
+    'hill': (hill, get_hill_params, get_hill_bounds),
+    'hill_decay': (hill_decay, get_hill_decay_params, get_hill_decay_bounds),
 }
 
 
