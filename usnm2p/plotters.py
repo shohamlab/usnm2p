@@ -7490,3 +7490,182 @@ def plot_dose_alignment_residuals(P, DC, mu, se, fit=None, kind='fit', metrics=D
     if title is not None:
         ax.set_title(title, fontsize=fs + 1)
     return fig
+
+
+# ---------------------------------------------------------------------------------------
+# Matched-dose design analysis
+# ---------------------------------------------------------------------------------------
+
+def plot_matched_dose_pairs(pairs, b, ykey=None, axes=None, ns=(1., 4.), palette=None, fs=10):
+    '''
+    Plot responses of matched-I_SPTA condition pairs, together with the deviations predicted 
+    by alternative dose metrics:
+        - left: low-DC vs high-DC responses for each (dataset, PRF, dose level) pair. 
+          The identity line corresponds to n = 2 (I_SPTA).
+        - right: pair difference (low DC - high DC) vs PRF (mean ± SEM across datasets),
+          per dose level.
+    Predictions for exponent n follow from the fitted dose slope b: diff = b * (n - 2) * dlog2P.
+
+    :param pairs: matched-dose pairs (output of get_matched_dose_pairs)
+    :param b: response change per doubling of I_SPTA (from fit_matched_dose_model)
+    :param ykey (optional): output variable name (for axis labels)
+    :param ns: alternative exponents for which to plot predicted deviations
+    :return: figure handle
+    '''
+    if axes is None:
+        fig, axes = plt.subplots(1, 2, figsize=(8, 3.5))
+    else:
+        fig = axes[0].get_figure()
+    for ax in axes:
+        sns.despine(ax=ax)
+    lo, hi = pairs.attrs.get('DCs', ('low', 'high'))
+    levels = pairs.index.unique('level')
+    if palette is None:
+        palette = dict(zip(levels, sns.color_palette('flare', len(levels))))
+    dlog2P = pairs['dlog2P'].mean()
+    names = {n: [m.split(' ')[0] for m, nm in DOSE_EXPONENTS.items() if nm == n] for n in [2.] + list(ns)}
+    lstyles = dict(zip(ns, ['--', ':', '-.']))
+    ylabel = ykey if ykey is not None else 'response'
+
+    # Left: scatter of pair responses
+    ax = axes[0]
+    for lvl, gdata in pairs.groupby('level'):
+        ax.scatter(gdata['y_highDC'], gdata['y_lowDC'], s=12, color=palette[lvl], alpha=.7, 
+                   label=f'{lvl:g} W/cm2')
+    lims = np.array([min(ax.get_xlim()[0], ax.get_ylim()[0]), max(ax.get_xlim()[1], ax.get_ylim()[1])])
+    ax.plot(lims, lims, c='k', lw=1, label=f'n = 2 ({"/".join(names[2.])})')
+    for n in ns:
+        ax.plot(lims, lims + b * (n - 2) * dlog2P, c='k', lw=1, ls=lstyles[n], 
+                label=f'n = {n:g} ({"/".join(names[n])})')
+    ax.set_xlim(*lims)
+    ax.set_ylim(*lims)
+    ax.set_aspect(1)
+    ax.set_xlabel(f'{ylabel}\n(DC = {hi:g}%)', fontsize=fs)
+    ax.set_ylabel(f'{ylabel}\n(DC = {lo:g}%)', fontsize=fs)
+    ax.legend(frameon=False, fontsize=fs - 2, loc='upper left')
+
+    # Right: pair differences vs PRF
+    ax = axes[1]
+    PRFs = np.sort(pairs.index.unique(Label.PRF))
+    offsets = dict(zip(levels, np.linspace(-.04, .04, len(levels))))
+    for lvl, gdata in pairs.groupby('level'):
+        agg = gdata['diff'].groupby(Label.PRF).agg(['mean', 'sem']).reindex(PRFs)
+        ax.errorbar(agg.index * 10 ** offsets[lvl], agg['mean'], yerr=agg['sem'], fmt='o-', 
+                    c=palette[lvl], ms=4, label=f'{lvl:g} W/cm2')
+    ax.axhline(0, c='k', lw=1)
+    for n in ns:
+        ax.axhline(b * (n - 2) * dlog2P, c='k', lw=1, ls=lstyles[n])
+        ax.text(1.01, b * (n - 2) * dlog2P, f'n = {n:g}', transform=ax.get_yaxis_transform(), 
+                va='center', fontsize=fs - 2)
+    ax.text(1.01, 0, 'n = 2', transform=ax.get_yaxis_transform(), va='center', fontsize=fs - 2)
+    ax.set_xscale('log')
+    ax.set_xlabel(Label.PRF, fontsize=fs)
+    ax.set_ylabel(f'Δ {ylabel}\n(DC {lo:g}% - DC {hi:g}%)', fontsize=fs)
+    ax.legend(frameon=False, fontsize=fs - 2, loc='center left')
+    fig.tight_layout()
+    return fig
+
+
+def plot_matched_dose_bootstrap(res, axes=None, color='k', title=None, fs=10, ci=.95):
+    '''
+    Plot bootstrap distributions of matched-dose model estimates:
+        - left: equivalent dose exponent n, with reference exponents of candidate metrics
+        - right: I_SPTA fold-change equivalent to the effect of the PRF range spanned by 
+          the data (1 = no PRF effect), with its upper confidence bound
+
+    :param res: bootstrap results (output of bootstrap_matched_dose_model)
+    :return: figure handle
+    '''
+    if axes is None:
+        fig, axes = plt.subplots(1, 2, figsize=(8, 3))
+    else:
+        fig = axes[0].get_figure()
+    alpha = (1 - ci) / 2
+    obs = res.loc['observed'].iloc[0]
+    boot = res.loc['boot']
+    for ax, key in zip(axes, ['n', 'PRF equiv. I_SPTA factor']):
+        sns.despine(ax=ax)
+        vals = boot[key].astype(float).dropna()
+        if key == 'PRF equiv. I_SPTA factor':
+            vals = np.log2(vals)
+            ref = np.log2(obs[key])
+        else:
+            ref = obs[key]
+        lb, ub = vals.quantile([alpha, 1 - alpha]).values
+        ax.hist(vals, bins=40, color=color, alpha=.4)
+        ax.axvline(ref, c=color, lw=2)
+        ax.axvspan(lb, ub, color=color, alpha=.1)
+        if key == 'n':
+            _add_dose_exponent_refs(ax, fs=fs - 2)
+            ax.set_xlabel('equivalent exponent n', fontsize=fs)
+            ax.set_title(f'n = {ref:.2f} [{lb:.2f}, {ub:.2f}]', fontsize=fs, pad=22)
+        else:
+            ax.axvline(0, c='silver', ls='--', lw=1)
+            ax.axvline(1, c='silver', ls='--', lw=1)
+            ax.text(1, 1.01, 'I_SPTA x2', transform=ax.get_xaxis_transform(), ha='center', 
+                    va='bottom', fontsize=fs - 2)
+            ticks = ax.get_xticks()
+            ax.set_xticks(ticks)
+            ax.set_xticklabels([f'{2 ** t:.2g}' for t in ticks])
+            ax.set_xlim(vals.min(), max(vals.max(), 1.1))
+            ax.set_xlabel('PRF effect as equivalent\nI_SPTA fold-change', fontsize=fs)
+            ax.set_title(f'factor = {2 ** ref:.2f} [{2 ** lb:.2f}, {2 ** ub:.2f}]', fontsize=fs, pad=22)
+        ax.set_ylabel('bootstrap count', fontsize=fs)
+    if title is not None:
+        fig.suptitle(title, fontsize=fs + 1, y=1.08)
+    fig.tight_layout()
+    return fig
+
+
+def plot_matched_dose_sensitivity(results, counts=None, ref=None, axes=None, title=None, 
+                                  color='k', fs=10, ci=.95):
+    '''
+    Plot matched-dose model estimates (equivalent exponent n and PRF equivalent I_SPTA 
+    factor) across analysis variants (e.g. exclusion thresholds): observed value and 
+    bootstrap CI per variant.
+
+    :param results: dictionary of bootstrap results (output of bootstrap_matched_dose_model)
+        per variant label
+    :param counts (optional): dataframe of sample counts per variant (rows), annotated 
+        below the x-axis labels
+    :param ref (optional): label of the reference variant (highlighted)
+    :return: figure handle
+    '''
+    labels = list(results.keys())
+    if axes is None:
+        fig, axes = plt.subplots(1, 2, figsize=(max(8, 2.2 * len(labels)), 3.8))
+    else:
+        fig = axes[0].get_figure()
+    alpha = (1 - ci) / 2
+    xlabels = labels
+    if counts is not None:
+        xlabels = [
+            f'{l}\n' + '\n'.join(f'{v:.0f} {k}' for k, v in counts.loc[l].items()) 
+            for l in labels]
+    for ax, key in zip(axes, ['n', 'PRF equiv. I_SPTA factor']):
+        sns.despine(ax=ax)
+        for i, l in enumerate(labels):
+            res = results[l]
+            obs = res.loc['observed', key].iloc[0]
+            lb, ub = res.loc['boot', key].dropna().quantile([alpha, 1 - alpha]).values
+            c = 'C3' if l == ref else color
+            ax.plot([i, i], [lb, ub], c=c, lw=2)
+            ax.plot(i, obs, 'o', c=c, mfc='w', ms=6)
+        ax.set_xticks(range(len(labels)))
+        ax.set_xticklabels(xlabels, fontsize=fs - 2)
+        if key == 'n':
+            for n, names in {1.: 'P_SPTA', 2.: 'I_SPTA', 4.: 'I_SPTRMS'}.items():
+                ax.axhline(n, c='silver', ls='--', lw=1, zorder=-1)
+                ax.text(1.01, n, names, transform=ax.get_yaxis_transform(), va='center', fontsize=fs - 2)
+            ax.set_ylabel('equivalent exponent n', fontsize=fs)
+        else:
+            ax.set_yscale('log', base=2)
+            ax.axhline(1, c='silver', ls='--', lw=1, zorder=-1)
+            ax.axhline(2, c='silver', ls='--', lw=1, zorder=-1)
+            ax.text(1.01, 2, 'I_SPTA x2', transform=ax.get_yaxis_transform(), va='center', fontsize=fs - 2)
+            ax.yaxis.set_major_formatter(FormatStrFormatter('%.2g'))
+            ax.set_ylabel('PRF effect as equivalent\nI_SPTA fold-change', fontsize=fs)
+    if title is not None:
+        fig.suptitle(title, fontsize=fs + 1)
+    fig.tight_layout()
+    return fig

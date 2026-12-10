@@ -5946,7 +5946,7 @@ DOSE_ERRORS = ('sem', 'sem_noshared', 'rmse_rel')
 DOSE_NGRID = np.round(np.arange(.5, 6.01, .1), 2)
 
 
-def get_perdataset_stats(data, ykeys, hue=Label.ROI_RESP_TYPE, add_global=True):
+def get_perdataset_stats(data, ykeys, hue=Label.ROI_RESP_TYPE, add_global=True, params=None):
     '''
     Compute per-dataset, per-run ROI-average statistics of output variables, i.e. the
     intermediate step of the ROI-weighted cross-dataset average computed by
@@ -5956,14 +5956,17 @@ def get_perdataset_stats(data, ykeys, hue=Label.ROI_RESP_TYPE, add_global=True):
     :param ykeys: output variable(s)
     :param hue: categorical column by which to split ROIs (default: responder type)
     :param add_global: whether to add an "all" category pooling all ROIs
-    :return: (hue, dataset, run)-indexed dataframe with P, DC, ROI count, and mean and SEM 
-        (across ROIs) of each output variable
+    :param params: run-level parameter columns to carry over (default: P and DC)
+    :return: (hue, dataset, run)-indexed dataframe with run parameters, ROI count, and mean 
+        and SEM (across ROIs) of each output variable
     '''
     ykeys = as_iterable(ykeys)
+    if params is None:
+        params = [Label.P, Label.DC]
 
     def agg(df):
         gby = df.groupby([Label.DATASET, Label.RUN])
-        out = gby[[Label.P, Label.DC]].first()
+        out = gby[list(params)].first()
         out[Label.ROI_COUNT] = (df
             .reset_index(Label.ROI)
             .groupby([Label.DATASET, Label.RUN])[Label.ROI]
@@ -5983,9 +5986,18 @@ def get_perdataset_stats(data, ykeys, hue=Label.ROI_RESP_TYPE, add_global=True):
     return pd.concat(parts, names=[hue if hue is not None else 'group'])
 
 
-def get_mouse_id(dataset):
-    ''' Extract mouse identifier (date_mouse) from dataset ID (date_mouse_region...) '''
-    return '_'.join(dataset.split('_')[:2])
+def get_mouse_id(dataset, with_date=True):
+    '''
+    Extract mouse identifier from dataset ID (date_mouse_region...)
+
+    :param dataset: dataset ID
+    :param with_date: whether to include the date in the identifier. Use True when mouse 
+        labels are only unique within a date (e.g. "mouse1"), and False when they are 
+        unique animal IDs reused across imaging sessions (e.g. "TR1684")
+    :return: mouse identifier
+    '''
+    tokens = dataset.split('_')
+    return '_'.join(tokens[:2]) if with_date else tokens[1]
 
 
 def get_dataset_arrays(pdstats, ykey):
@@ -6421,3 +6433,159 @@ def summarize_dose_bootstrap(res, ci=.95):
         summary['LOO min'] = loo.min()
         summary['LOO max'] = loo.max()
     return summary
+
+
+# ---------------------------------------------------------------------------------------
+# Matched-dose design analysis (conditions pairs with matched I_SPTA but different P & DC)
+# ---------------------------------------------------------------------------------------
+# Rationale: two conditions with the same I_SPTA (P^2 * DC) but different (P, DC) combinations
+# have different doses under any metric with equivalent exponent n != 2. Writing the dose as
+# D = P^n * DC = I_SPTA * P^(n - 2) (up to constants), a response model locally linear in log D:
+#     y = a + b * log2(I_SPTA) + c * log2(P),   with c = b * (n - 2)
+# yields n = 2 + c / b. A null pressure effect at matched I_SPTA (c = 0) therefore implies n = 2,
+# irrespective of the shape of the dose-response function.
+
+def get_matched_dose_frame(df, ykey, units=None, level_decimals=0, extra=None):
+    '''
+    Assemble a tidy per-run frame for matched-dose analyses
+
+    :param df: (dataset, run)-indexed per-dataset stats (output of get_perdataset_stats), 
+        with P, DC, PRF, I_SPTA and run ID columns
+    :param ykey: output variable
+    :param units (optional): mapping of dataset to resampling unit (e.g. mouse ID)
+    :param level_decimals: decimals used to round I_SPTA into matched dose levels
+    :param extra (optional): dictionary of additional columns to carry over, as 
+        {name in output frame (must be a valid formula term): column key in input}
+    :return: dataframe with response, log-transformed dose parameters and grouping columns
+    '''
+    mu_key, _ = get_propagg_keys(ykey)
+    datasets = df.index.get_level_values(Label.DATASET)
+    out = pd.DataFrame({
+        'y': df[mu_key].values,
+        'log2I': np.log2(df[Label.ISPTA].values),
+        'log2P': np.log2(df[Label.P].values),
+        'log10PRF': np.log10(df[Label.PRF].values),
+        'PRF': df[Label.PRF].values,
+        'DC': df[Label.DC].values,
+        'P': df[Label.P].values,
+        'level': df[Label.ISPTA].round(level_decimals).values,
+        'runid': df[Label.RUNID].values,
+        'group': datasets,
+        'unit': datasets if units is None else datasets.map(units),
+    })
+    if extra is not None:
+        for name, key in extra.items():
+            out[name] = df[key].values
+    return out.dropna(subset=['y']).reset_index(drop=True)
+
+
+def get_matched_dose_pairs(d):
+    '''
+    Extract complete matched-dose pairs (same dataset, PRF and dose level, different DC)
+
+    :param d: tidy matched-dose frame (output of get_matched_dose_frame)
+    :return: (dataset, PRF, level)-indexed dataframe with responses of low-DC and high-DC
+        conditions, their difference (low DC - high DC), and the log2 pressure ratio
+    '''
+    piv = d.pivot_table(index=['group', 'PRF', 'level'], columns='DC', values=['y', 'log2P'])
+    dcs = sorted(piv['y'].columns)
+    if len(dcs) != 2:
+        raise ValueError(f'expected 2 duty cycles per matched-dose pair, found {dcs}')
+    lo, hi = dcs
+    pairs = pd.DataFrame({
+        'y_lowDC': piv[('y', lo)],
+        'y_highDC': piv[('y', hi)],
+        'dlog2P': piv[('log2P', lo)] - piv[('log2P', hi)],
+    }).dropna()
+    pairs['diff'] = pairs['y_lowDC'] - pairs['y_highDC']
+    pairs.index.names = [Label.DATASET, Label.PRF, 'level']
+    pairs.attrs['DCs'] = (lo, hi)
+    return pairs
+
+
+def fit_matched_dose_model(d, covariates=('runid',), lrt=False):
+    '''
+    Fit mixed models (random intercept per dataset) to matched-dose data, and derive:
+        - n: equivalent dose exponent (n = 2 + c / b)
+        - b: response change per doubling of I_SPTA
+        - c: response change per doubling of P at fixed I_SPTA
+        - PRF slope: response change per decade of PRF
+        - PRF equiv. factor: I_SPTA fold-change producing the same effect as the 
+          PRF change spanned by the data
+    and optionally a likelihood ratio test of categorical PRF effects (main + interaction
+    with dose level).
+
+    :param d: tidy matched-dose frame (output of get_matched_dose_frame)
+    :param covariates: additional covariates (default: run ID, i.e. position in experiment)
+    :param lrt: whether to run the PRF likelihood ratio test
+    :return: series of estimates
+    '''
+    import statsmodels.formula.api as smf
+    cov = ''.join(f' + {c}' for c in covariates)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        m = smf.mixedlm(f'y ~ log2I + log2P + log10PRF{cov}', d, groups=d['group']).fit(reml=False)
+    b, c, s = m.params['log2I'], m.params['log2P'], m.params['log10PRF']
+    prf_decades = np.log10(d['PRF'].max() / d['PRF'].min())
+    out = {
+        'n': 2 + c / b,
+        'b (per I_SPTA doubling)': b,
+        'c (per P doubling | I_SPTA)': c,
+        'c p-value': m.pvalues['log2P'],
+        'PRF slope (per decade)': s,
+        'PRF slope SE': m.bse['log10PRF'],
+        'PRF slope p-value': m.pvalues['log10PRF'],
+        'PRF equiv. I_SPTA factor': 2 ** (s * prf_decades / b),
+    }
+    for cv in covariates:
+        out[f'{cv} coef'] = m.params[cv]
+        out[f'{cv} p-value'] = m.pvalues[cv]
+    if lrt:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            full = smf.mixedlm(f'y ~ C(level) * C(PRF) + C(DC){cov}', d, groups=d['group']).fit(reml=False)
+            null = smf.mixedlm(f'y ~ C(level) + C(DC){cov}', d, groups=d['group']).fit(reml=False)
+        stat = 2 * (full.llf - null.llf)
+        dof = len(full.fe_params) - len(null.fe_params)
+        out.update({'PRF LRT chi2': stat, 'PRF LRT df': dof, 'PRF LRT p-value': chi2.sf(stat, dof)})
+    return pd.Series(out)
+
+
+def bootstrap_matched_dose_model(d, nboot=1000, loo=True, seed=0, exclude_prfs=None, 
+                                 covariates=('runid',)):
+    '''
+    Bootstrap matched-dose model estimates by resampling units (column "unit" of the frame, 
+    e.g. datasets or mice) with replacement. Resampled copies of a unit are relabeled so 
+    that they count as distinct groups in the mixed model.
+
+    :param d: tidy matched-dose frame (output of get_matched_dose_frame)
+    :param nboot: number of bootstrap draws
+    :param loo: whether to also run leave-one-unit-out fits
+    :param exclude_prfs (optional): PRF values to exclude
+    :return: dataframe of estimates, indexed by (sample type, sample ID), with sample type 
+        in ("observed", "boot", "loo")
+    '''
+    if exclude_prfs is not None:
+        d = d[~d['PRF'].isin(as_iterable(exclude_prfs))].reset_index(drop=True)
+    uunits = d['unit'].unique()
+    byunit = {u: d[d['unit'] == u] for u in uunits}
+    rng = np.random.default_rng(seed)
+    logger.info(
+        f'fitting matched-dose model on {nboot} bootstrap draws over {uunits.size} units'
+        f'{" + leave-one-out" if loo else ""}...')
+    results = {('observed', 0): fit_matched_dose_model(d, covariates=covariates, lrt=True)}
+    for ib in tqdm(range(nboot)):
+        draw = rng.choice(uunits, uunits.size, replace=True)
+        db = pd.concat([
+            byunit[u].assign(group=byunit[u]['group'].astype(str) + f'_{i}') 
+            for i, u in enumerate(draw)], ignore_index=True)
+        try:
+            results[('boot', ib)] = fit_matched_dose_model(db, covariates=covariates)
+        except (ValueError, np.linalg.LinAlgError):
+            pass
+    if loo:
+        for u in uunits:
+            results[('loo', u)] = fit_matched_dose_model(d[d['unit'] != u], covariates=covariates)
+    res = pd.DataFrame(results).T
+    res.index.names = ['sample', 'sample ID']
+    return res
