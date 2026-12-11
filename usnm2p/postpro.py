@@ -6665,8 +6665,71 @@ def fit_matched_dose_model(d, covariates=('runid',), lrt=False):
     return pd.Series(out)
 
 
+def fit_matched_dose_model_by_level(d, covariates=('runid',), lrt=False):
+    '''
+    Fit matched-dose mixed models (random intercept per dataset) with level-specific pressure 
+    and PRF slopes, to test whether the dose exponent and PRF dependence differ between 
+    matched I_SPTA levels. Derives, for each level L:
+        - c [L]: response change per doubling of P at fixed I_SPTA
+        - n [L]: equivalent dose exponent (2 + c [L] / b, with b the I_SPTA slope of the 
+          common-slope model, since b is poorly identified once pressure slopes are level-specific)
+        - PRF slope [L]: response change per decade of PRF (and its p-value)
+        - PRF equiv. I_SPTA factor [L]: I_SPTA fold-change producing the same effect as 
+          the PRF change spanned by the data
+    and p-values of level differences in pressure and PRF slopes (Wald tests of interaction 
+    terms vs. the lowest level). If lrt is True, also runs a likelihood ratio test of 
+    categorical PRF effects within each level.
+
+    :param d: tidy matched-dose frame (output of get_matched_dose_frame)
+    :param covariates: additional covariates (default: run ID, i.e. position in experiment)
+    :param lrt: whether to run per-level PRF likelihood ratio tests
+    :return: series of estimates
+    '''
+    import statsmodels.formula.api as smf
+    cov = ''.join(f' + {c}' for c in covariates)
+    levels = np.sort(d['level'].unique())
+    d = d.copy()
+    for i, lvl in enumerate(levels):
+        d[f'is{i}'] = (d['level'] == lvl).astype(float)
+    # Cell-means parameterization: level-specific pressure and PRF slopes
+    pterms = ' + '.join(f'is{i}:log2P + is{i}:log10PRF' for i in range(len(levels)))
+    # Reference parameterization: common slopes + level differences (w.r.t. lowest level)
+    iterms = ''.join(f' + is{i}:log2P + is{i}:log10PRF' for i in range(1, len(levels)))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        m0 = smf.mixedlm(f'y ~ log2I + log2P + log10PRF{cov}', d, groups=d['group']).fit(reml=False)
+        m = smf.mixedlm(f'y ~ log2I + {pterms}{cov}', d, groups=d['group']).fit(reml=False)
+        mi = smf.mixedlm(f'y ~ log2I + log2P + log10PRF{iterms}{cov}', d, groups=d['group']).fit(reml=False)
+    b = m0.params['log2I']
+    prf_decades = np.log10(d['PRF'].max() / d['PRF'].min())
+    out = {'b (per I_SPTA doubling)': b}
+    for i, lvl in enumerate(levels):
+        key = f'{lvl:g} W/cm2'
+        c, s = m.params[f'is{i}:log2P'], m.params[f'is{i}:log10PRF']
+        out[f'n [{key}]'] = 2 + c / b
+        out[f'c [{key}]'] = c
+        out[f'PRF slope [{key}]'] = s
+        out[f'PRF slope p-value [{key}]'] = m.pvalues[f'is{i}:log10PRF']
+        out[f'PRF equiv. I_SPTA factor [{key}]'] = 2 ** (s * prf_decades / b)
+    for i in range(1, len(levels)):
+        key = f'{levels[i]:g} vs {levels[0]:g} W/cm2'
+        out[f'c difference p-value [{key}]'] = mi.pvalues[f'is{i}:log2P']
+        out[f'PRF slope difference p-value [{key}]'] = mi.pvalues[f'is{i}:log10PRF']
+    if lrt:
+        for lvl in levels:
+            dl = d[d['level'] == lvl]
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                full = smf.mixedlm(f'y ~ C(PRF) + log2P{cov}', dl, groups=dl['group']).fit(reml=False)
+                null = smf.mixedlm(f'y ~ log2P{cov}', dl, groups=dl['group']).fit(reml=False)
+            stat = 2 * (full.llf - null.llf)
+            dof = len(full.fe_params) - len(null.fe_params)
+            out[f'PRF LRT p-value [{lvl:g} W/cm2]'] = chi2.sf(stat, dof)
+    return pd.Series(out)
+
+
 def bootstrap_matched_dose_model(d, nboot=1000, loo=True, seed=0, exclude_prfs=None, 
-                                 covariates=('runid',)):
+                                 covariates=('runid',), fitfunc=None):
     '''
     Bootstrap matched-dose model estimates by resampling units (column "unit" of the frame, 
     e.g. datasets or mice) with replacement. Resampled copies of a unit are relabeled so 
@@ -6676,9 +6739,13 @@ def bootstrap_matched_dose_model(d, nboot=1000, loo=True, seed=0, exclude_prfs=N
     :param nboot: number of bootstrap draws
     :param loo: whether to also run leave-one-unit-out fits
     :param exclude_prfs (optional): PRF values to exclude
+    :param fitfunc (optional): model fitting function with signature (d, covariates, lrt) 
+        returning a series of estimates (default: fit_matched_dose_model)
     :return: dataframe of estimates, indexed by (sample type, sample ID), with sample type 
         in ("observed", "boot", "loo")
     '''
+    if fitfunc is None:
+        fitfunc = fit_matched_dose_model
     if exclude_prfs is not None:
         d = d[~d['PRF'].isin(as_iterable(exclude_prfs))].reset_index(drop=True)
     uunits = d['unit'].unique()
@@ -6687,19 +6754,19 @@ def bootstrap_matched_dose_model(d, nboot=1000, loo=True, seed=0, exclude_prfs=N
     logger.info(
         f'fitting matched-dose model on {nboot} bootstrap draws over {uunits.size} units'
         f'{" + leave-one-out" if loo else ""}...')
-    results = {('observed', 0): fit_matched_dose_model(d, covariates=covariates, lrt=True)}
+    results = {('observed', 0): fitfunc(d, covariates=covariates, lrt=True)}
     for ib in tqdm(range(nboot)):
         draw = rng.choice(uunits, uunits.size, replace=True)
         db = pd.concat([
             byunit[u].assign(group=byunit[u]['group'].astype(str) + f'_{i}') 
             for i, u in enumerate(draw)], ignore_index=True)
         try:
-            results[('boot', ib)] = fit_matched_dose_model(db, covariates=covariates)
+            results[('boot', ib)] = fitfunc(db, covariates=covariates)
         except (ValueError, np.linalg.LinAlgError):
             pass
     if loo:
         for u in uunits:
-            results[('loo', u)] = fit_matched_dose_model(d[d['unit'] != u], covariates=covariates)
+            results[('loo', u)] = fitfunc(d[d['unit'] != u], covariates=covariates)
     res = pd.DataFrame(results).T
     res.index.names = ['sample', 'sample ID']
     return res

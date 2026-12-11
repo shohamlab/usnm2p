@@ -7611,6 +7611,42 @@ def plot_matched_dose_pairs(pairs, b, ykey=None, axes=None, ns=(1., 4.), palette
     return fig
 
 
+def plot_matched_dose_prf_by_level(d, ykey=None, ax=None, title=None, colors=None, fs=10):
+    '''
+    Plot responses as a function of PRF for each matched I_SPTA level (mean +/- SEM across 
+    datasets, after averaging the two pressure-duty cycle combinations within each dataset)
+
+    :param d: tidy matched-dose frame (output of get_matched_dose_frame)
+    :param ykey (optional): output variable label (for y-axis)
+    :param ax (optional): plotting axis
+    :return: figure handle
+    '''
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(4, 3))
+    else:
+        fig = ax.get_figure()
+    sns.despine(ax=ax)
+    stats = (
+        d.groupby(['level', 'PRF', 'group'])['y'].mean()
+        .groupby(['level', 'PRF']).agg(['mean', 'sem'])
+    )
+    levels = stats.index.unique('level')
+    if colors is None:
+        colors = dict(zip(levels, sns.color_palette('flare', len(levels))))
+    for lvl in levels:
+        s = stats.loc[lvl]
+        ax.errorbar(s.index, s['mean'], yerr=s['sem'], marker='o', capsize=3, 
+                    c=colors[lvl], label=f'{lvl:g} W/cm2')
+    ax.set_xscale('log')
+    ax.axhline(0, c='k', lw=.8, ls='--')
+    ax.set_xlabel('PRF (Hz)', fontsize=fs)
+    ax.set_ylabel(ykey if ykey is not None else 'response', fontsize=fs)
+    ax.legend(frameon=False, fontsize=fs - 2, title='I_SPTA level', title_fontsize=fs - 2)
+    if title is not None:
+        ax.set_title(title, fontsize=fs + 1)
+    return fig
+
+
 def plot_matched_dose_bootstrap(res, axes=None, color='k', title=None, fs=10, ci=.95):
     '''
     Plot bootstrap distributions of matched-dose model estimates:
