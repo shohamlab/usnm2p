@@ -7382,11 +7382,56 @@ def plot_dose_exponent_profile(P, DC, mu, se, res=None, model='hill_decay', ngri
         ax.axhline(thr, c='k', ls=ls, lw=.8)
     if res is not None:
         boot = res.loc['boot', ('n_hat', f'joint {model}', '')].dropna()
-        ax.axvspan(*boot.quantile([.025, .975]).values, fc=color, alpha=.15, label='bootstrap 95% CI')
-        ax.legend(frameon=False, fontsize=fs - 2, loc='upper right')
+        if not boot.empty:  # (joint fits may be skipped on bootstrap draws)
+            ax.axvspan(*boot.quantile([.025, .975]).values, fc=color, alpha=.15, label='bootstrap 95% CI')
+            ax.legend(frameon=False, fontsize=fs - 2, loc='upper right')
     ax.set_ylim(0, max(10, min(dchi2.max(), 30)))
     ax.set_xlabel('equivalent exponent n', fontsize=fs)
     ax.set_ylabel(f'Δχ² / max(χ²_red, 1)\n(χ²_red = {free["chi2"] / dof:.2f})', fontsize=fs)
+    _add_dose_exponent_refs(ax, metrics=metrics, fs=fs - 2)
+    if title is not None:
+        ax.set_title(title, fontsize=fs + 1, pad=15)
+    return fig
+
+
+def plot_dose_bias_profile(res, methods=('fit|supra', 'pchip|supra'), ax=None, title=None,
+                           colors=None, metrics=DOSE_METRICS, fs=10, ci=.95, ylim=None):
+    '''
+    Plot signed alignment bias between P sweep data and DC sweep predictions as a function
+    of the equivalent exponent n: observed profile (line) and bootstrap percentile band,
+    with bootstrap CI of the zero-crossing exponent annotated in the legend.
+
+    :param res: dose alignment results dataframe (output of bootstrap_dose_alignment)
+    :param methods: "<predictor>|<subset>" methods to plot
+    :param ax (optional): plotting axis
+    :return: figure handle
+    '''
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(4, 3))
+    else:
+        fig = ax.get_figure()
+    sns.despine(ax=ax)
+    if colors is None:
+        colors = dict(zip(methods, sns.color_palette('Dark2', len(methods))))
+    alpha = (1 - ci) / 2
+    for method in methods:
+        prof = res['bias_n'][method]
+        n = np.array([float(k.split('=')[1]) for k in prof.columns])
+        obs = prof.loc['observed'].iloc[0].values
+        boot = prof.loc['boot']
+        lb, ub = boot.quantile(alpha).values, boot.quantile(1 - alpha).values
+        n0 = res.loc['boot', ('n_hat', f'bias0 {method}', '')]
+        n0obs = res.loc['observed', ('n_hat', f'bias0 {method}', '')].iloc[0]
+        n0lb, n0ub = n0.quantile([alpha, 1 - alpha]).values
+        label = f'{method.replace("|", ", ")}: $n_0$ = {n0obs:.2f} [{n0lb:.2f}, {n0ub:.2f}]'
+        ax.fill_between(n, lb, ub, fc=colors[method], alpha=.2, lw=0)
+        ax.plot(n, obs, c=colors[method], label=label)
+    ax.axhline(0, c='k', lw=.8)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+    ax.set_xlabel('equivalent exponent n', fontsize=fs)
+    ax.set_ylabel('mean signed residual (SEM units)', fontsize=fs)
+    ax.legend(frameon=False, fontsize=fs - 3, loc='upper left')
     _add_dose_exponent_refs(ax, metrics=metrics, fs=fs - 2)
     if title is not None:
         ax.set_title(title, fontsize=fs + 1, pad=15)

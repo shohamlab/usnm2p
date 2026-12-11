@@ -6228,8 +6228,84 @@ def get_isoresponse_exponents(P, DC, y, iDC, iP, p_ref=P_REF, dc_ref=DC_REF):
     return pd.Series(out, name='n', dtype=float)
 
 
+DOSE_BIAS_SUBSETS = ('supra', 'noshared')
+
+
+def compute_dose_bias(P, DC, mu, se, iDC, iP, fit=None, kinds=DOSE_PREDICTORS, ngrid=None,
+                      pmin=.4, nmetrics=None, p_ref=P_REF):
+    '''
+    Compute signed alignment bias between P sweep data and DC sweep predictions, as a
+    function of the equivalent dose exponent n.
+
+    Rationale: an incorrect exponent shifts all P sweep points (P < Pref) in the same direction
+    along the dose axis (too far right for n too small, too far left for n too large), yielding
+    a systematic, sign-consistent misalignment rather than added scatter. The mean signed
+    SEM-normalized residual separates this bias from noise (for a correct exponent, it is
+    centered on zero, whereas the mean absolute residual is ~0.8 under pure noise).
+
+    Since DC sweep doses (P = Pref) do not depend on n, a single DC predictor is constructed
+    per predictor kind and evaluated at the n-dependent P sweep doses. While P sweep points
+    remain on the rising portion of the DC curve, the bias increases monotonically with n,
+    and its zero crossing provides a sign-preserving estimate of n.
+
+    :param P, DC, mu, se: run-level pressure, duty cycle, mean and SEM vectors
+    :param iDC, iP: DC and P sweep indexes (output of get_sweep_indexes)
+    :param fit: line-specific fit function key used for "fit" predictor
+    :param kinds: predictor kinds
+    :param ngrid: grid of equivalent exponents
+    :param pmin: minimal pressure of P sweep points included in the "supra" (supra-threshold) subset
+    :param nmetrics: dictionary of metric: exponent for which to report biases
+    :return: dictionary of results with (quantity, method, item) keys:
+        - ("bias", "<kind>|<subset>", metric): signed bias at each metric's exponent
+        - ("bias_n", "<kind>|<subset>", "n=<n>"): signed bias profile over n grid
+        - ("n_hat", "bias0 <kind>|<subset>", ""): exponent at which bias crosses zero
+          (NaN if no crossing within grid)
+        with subsets "supra" (pmin <= P < Pref) and "noshared" (0 < P < Pref)
+    '''
+    if ngrid is None:
+        ngrid = DOSE_NGRID
+    if nmetrics is None:
+        nmetrics = {}
+    Pp, DCp, yp, sp = P[iP], DC[iP], mu[iP], _floor_sem(se)[iP]
+    masks = {
+        'supra': (Pp >= pmin - 1e-6) & (Pp < p_ref - 1e-6),
+        'noshared': (Pp > 0) & (Pp < p_ref - 1e-6),
+    }
+    # DC sweep doses (n-independent, P = 0 anchor mapped to zero dose)
+    xDC = np.where(P[iDC] == 0, 0., DC[iDC] * 1e-2)
+    out = {}
+    for kind in kinds:
+        try:
+            pred = make_dose_predictor(xDC, mu[iDC], kind, fit=fit)
+        except (ValueError, RuntimeError, TypeError):
+            pred = None
+        def get_bias(n, mask):
+            if pred is None or not mask.any():
+                return np.nan
+            x = get_dose_coordinates(Pp[mask], DCp[mask], n=n)
+            return np.mean((yp[mask] - pred(x)) / sp[mask])
+        for subset, mask in masks.items():
+            mkey = f'{kind}|{subset}'
+            for m, n in nmetrics.items():
+                out[('bias', mkey, m)] = get_bias(n, mask)
+            prof = np.array([get_bias(n, mask) for n in ngrid])
+            for n, b in zip(ngrid, prof):
+                out[('bias_n', mkey, f'n={n:g}')] = b
+            # Zero crossing (first sign change from negative to positive), linearly interpolated
+            n0 = np.nan
+            ok = np.isfinite(prof)
+            ng, pr = ngrid[ok], prof[ok]
+            icross = np.where((pr[:-1] < 0) & (pr[1:] >= 0))[0]
+            if icross.size > 0:
+                i = icross[0]
+                n0 = ng[i] - pr[i] * (ng[i + 1] - ng[i]) / (pr[i + 1] - pr[i])
+            out[('n_hat', f'bias0 {mkey}', '')] = n0
+    return out
+
+
 def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=DOSE_PREDICTORS, 
-                           model='hill_decay', ngrid=None, p_ref=P_REF, dc_ref=DC_REF):
+                           model='hill_decay', ngrid=None, p_ref=P_REF, dc_ref=DC_REF, bias_pmin=.4,
+                           joint=True):
     '''
     Run the full set of dose alignment analyses on a single set of condition-level 
     (mean, SEM) data.
@@ -6240,6 +6316,9 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
     :param kinds: predictor kinds for DC sweep -> P sweep alignment
     :param model: function used for joint dose model fit
     :param ngrid: grid of equivalent exponents for non-parametric alignment scans
+    :param bias_pmin: minimal pressure of P sweep points used for supra-threshold signed bias
+    :param joint: whether to run joint model fits (computationally dominant step; 
+        if False, joint fit outputs are set to NaN)
     :return: series indexed by (quantity, method, item), with:
         - ("delta", "<predictor>|<error>", metric): alignment errors per metric
         - ("n_hat", "joint <model>", ""): equivalent exponent from joint fit (free n)
@@ -6248,9 +6327,17 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
         - ("n_hat", "argmin <predictor>", ""): n minimizing SEM-normalized alignment error 
           with non-parametric predictors
         - ("n_hat", "iso P=<P>", ""): model-free iso-response exponents
+        - ("bias", "<predictor>|<subset>", metric): signed SEM-normalized alignment bias
+          per metric (see compute_dose_bias)
+        - ("bias_n", "<predictor>|<subset>", "n=<n>"): signed bias profile across exponents
+        - ("n_hat", "bias0 <predictor>|<subset>", ""): exponent at which signed bias vanishes
     '''
     if ngrid is None:
         ngrid = DOSE_NGRID
+    # Drop conditions without valid data (e.g. resamples containing no dataset with that run)
+    valid = np.isfinite(mu)
+    if not valid.all():
+        P, DC, mu, se = P[valid], DC[valid], mu[valid], se[valid]
     iDC, iP, shared = get_sweep_indexes(P, DC, p_ref=p_ref, dc_ref=dc_ref)
     se_P = _floor_sem(se)[iP]
     yrange = np.ptp(mu[iDC])
@@ -6269,28 +6356,44 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
                 out[('delta', f'{kind}|{errkey}', metric)] = val
 
     # Joint fit with free exponent, and chi2 penalty at each metric's exponent
+    # (computationally dominant step: can be skipped, in which case outputs are set to NaN)
     jkey = f'joint {model}'
-    ifit = np.unique(np.r_[iDC, iP])
-    free = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model)
-    out[('n_hat', jkey, '')] = free['n']
-    dof = free['npts'] - free['nparams']
-    out[('redchi2', jkey, '')] = free['chi2'] / dof if dof > 0 else np.nan
-    for n in sorted(set(DOSE_EXPONENTS[m] for m in metrics)):
-        fixed = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model, n=n)
-        out[('dchi2', jkey, f'n={n:g}')] = fixed['chi2'] - free['chi2']
+    nrefs = sorted(set(DOSE_EXPONENTS[m] for m in metrics))
+    if joint:
+        ifit = np.unique(np.r_[iDC, iP])
+        free = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model)
+        out[('n_hat', jkey, '')] = free['n']
+        dof = free['npts'] - free['nparams']
+        out[('redchi2', jkey, '')] = free['chi2'] / dof if dof > 0 else np.nan
+        for n in nrefs:
+            fixed = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model, n=n)
+            out[('dchi2', jkey, f'n={n:g}')] = fixed['chi2'] - free['chi2']
+    else:
+        out[('n_hat', jkey, '')] = np.nan
+        out[('redchi2', jkey, '')] = np.nan
+        for n in nrefs:
+            out[('dchi2', jkey, f'n={n:g}')] = np.nan
 
     # Exponent minimizing alignment error with non-parametric predictors
     for kind in DOSE_NONPARAM_PREDICTORS:
         errs = []
         for n in ngrid:
             x = get_dose_coordinates(P, DC, n=n)
-            pred = make_dose_predictor(x[iDC], mu[iDC], kind)
-            errs.append(compute_alignment_errors(mu[iP], pred(x[iP]), se_P, shared, yrange)['sem'])
+            try:
+                pred = make_dose_predictor(x[iDC], mu[iDC], kind)
+                errs.append(compute_alignment_errors(mu[iP], pred(x[iP]), se_P, shared, yrange)['sem'])
+            except ValueError:
+                errs.append(np.nan)
         out[('n_hat', f'argmin {kind}', '')] = ngrid[np.nanargmin(errs)] if np.any(np.isfinite(errs)) else np.nan
 
     # Model-free iso-response exponents
     for Pval, n in get_isoresponse_exponents(P, DC, mu, iDC, iP, p_ref=p_ref, dc_ref=dc_ref).items():
         out[('n_hat', f'iso P={Pval:g}', '')] = n
+
+    # Signed alignment bias profiles, metric biases and zero-crossing exponents
+    out.update(compute_dose_bias(
+        P, DC, mu, se, iDC, iP, fit=fit, kinds=kinds, ngrid=ngrid, pmin=bias_pmin,
+        nmetrics={m: DOSE_EXPONENTS[m] for m in metrics}))
 
     s = pd.Series(out, dtype=float)
     s.index.names = ['quantity', 'method', 'item']
@@ -6310,7 +6413,7 @@ def _analyze_dose_alignment_quiet(*args, **kwargs):
 
 
 def bootstrap_dose_alignment(pdstats, ykey, nboot=500, resample='dataset', loo=True, 
-                             seed=0, n_jobs=1, **kwargs):
+                             seed=0, n_jobs=1, joint_boot=True, **kwargs):
     '''
     Assess robustness of dose alignment analyses by resampling datasets (or mice) with 
     replacement, recomputing the ROI-weighted cross-dataset average and re-running all 
@@ -6324,6 +6427,8 @@ def bootstrap_dose_alignment(pdstats, ykey, nboot=500, resample='dataset', loo=T
     :param loo: whether to also run leave-one-unit-out analyses
     :param seed: random seed
     :param n_jobs: number of parallel jobs (joblib)
+    :param joint_boot: whether to run joint model fits on bootstrap draws (if False, joint fits 
+        are only run on observed and leave-one-out samples, which speeds up computations ~10-fold)
     :param kwargs: additional arguments passed to analyze_dose_alignment
     :return: dataframe of analysis results, indexed by (sample type, sample ID), with 
         sample type in ("observed", "boot", "loo")
@@ -6355,15 +6460,19 @@ def bootstrap_dose_alignment(pdstats, ykey, nboot=500, resample='dataset', loo=T
         f'({nboot} {resample}-level bootstrap draws{", leave-one-out" if loo else ""}) '
         f'from {len(datasets)} datasets ({uunits.size} {resample} units)...')
 
-    def run(idx):
-        mu, se = aggregate_dataset_arrays(M, C, idx=idx)
-        return _analyze_dose_alignment_quiet(P, DC, mu, se, **kwargs)
+    def run(key, idx):
+        with warnings.catch_warnings():
+            # (conditions present in a single resampled dataset have undefined SEM)
+            warnings.simplefilter('ignore', RuntimeWarning)
+            mu, se = aggregate_dataset_arrays(M, C, idx=idx)
+        joint = joint_boot or key[0] != 'boot'
+        return _analyze_dose_alignment_quiet(P, DC, mu, se, joint=joint, **kwargs)
 
     if n_jobs == 1:
-        results = [run(idx) for idx in tqdm(samples.values())]
+        results = [run(key, idx) for key, idx in tqdm(samples.items())]
     else:
         from joblib import Parallel, delayed
-        results = Parallel(n_jobs=n_jobs)(delayed(run)(idx) for idx in samples.values())
+        results = Parallel(n_jobs=n_jobs)(delayed(run)(key, idx) for key, idx in samples.items())
     
     res = pd.concat(results, axis=1, keys=list(samples.keys())).T
     res.index.names = ['sample', 'sample ID']
