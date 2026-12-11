@@ -9,7 +9,7 @@
 import logging
 import warnings
 from collections import Counter
-from itertools import combinations
+from itertools import combinations, product
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
@@ -6260,7 +6260,9 @@ def compute_dose_bias(P, DC, mu, se, iDC, iP, fit=None, kinds=DOSE_PREDICTORS, n
         - ("bias_n", "<kind>|<subset>", "n=<n>"): signed bias profile over n grid
         - ("n_hat", "bias0 <kind>|<subset>", ""): exponent at which bias crosses zero
           (NaN if no crossing within grid)
-        with subsets "supra" (pmin <= P < Pref) and "noshared" (0 < P < Pref)
+        with subsets "supra" (pmin <= P < Pref) and "noshared" (0 < P < Pref), and with 
+        "_unw" variants of each subset in which residuals are not SEM-weighted but normalized 
+        by the range of the DC sweep response (i.e. fraction of response range)
     '''
     if ngrid is None:
         ngrid = DOSE_NGRID
@@ -6271,6 +6273,9 @@ def compute_dose_bias(P, DC, mu, se, iDC, iP, fit=None, kinds=DOSE_PREDICTORS, n
         'supra': (Pp >= pmin - 1e-6) & (Pp < p_ref - 1e-6),
         'noshared': (Pp > 0) & (Pp < p_ref - 1e-6),
     }
+    # Residual normalization: SEM-weighted, or unweighted (scaled by DC response range)
+    yrange = np.ptp(mu[iDC])
+    norms = {'': sp, '_unw': np.full_like(sp, yrange if yrange > 0 else np.nan)}
     # DC sweep doses (n-independent, P = 0 anchor mapped to zero dose)
     xDC = np.where(P[iDC] == 0, 0., DC[iDC] * 1e-2)
     out = {}
@@ -6279,16 +6284,16 @@ def compute_dose_bias(P, DC, mu, se, iDC, iP, fit=None, kinds=DOSE_PREDICTORS, n
             pred = make_dose_predictor(xDC, mu[iDC], kind, fit=fit)
         except (ValueError, RuntimeError, TypeError):
             pred = None
-        def get_bias(n, mask):
+        def get_bias(n, mask, norm):
             if pred is None or not mask.any():
                 return np.nan
             x = get_dose_coordinates(Pp[mask], DCp[mask], n=n)
-            return np.mean((yp[mask] - pred(x)) / sp[mask])
-        for subset, mask in masks.items():
-            mkey = f'{kind}|{subset}'
+            return np.mean((yp[mask] - pred(x)) / norm[mask])
+        for (subset, mask), (suffix, norm) in product(masks.items(), norms.items()):
+            mkey = f'{kind}|{subset}{suffix}'
             for m, n in nmetrics.items():
-                out[('bias', mkey, m)] = get_bias(n, mask)
-            prof = np.array([get_bias(n, mask) for n in ngrid])
+                out[('bias', mkey, m)] = get_bias(n, mask, norm)
+            prof = np.array([get_bias(n, mask, norm) for n in ngrid])
             for n, b in zip(ngrid, prof):
                 out[('bias_n', mkey, f'n={n:g}')] = b
             # Zero crossing (first sign change from negative to positive), linearly interpolated
