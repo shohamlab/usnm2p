@@ -7307,9 +7307,11 @@ def _get_dose_metric_palette(metrics):
 
 def _add_dose_exponent_refs(ax, metrics=DOSE_METRICS, fs=8):
     ''' Add vertical reference lines at equivalent exponents of candidate dose metrics '''
+    # Group metric names by equivalent exponent (metrics sharing the same n share one line)
     nrefs = {}
     for m in metrics:
         nrefs.setdefault(DOSE_EXPONENTS[m], []).append(m.split(' ')[0])
+    # Draw a dashed line at each exponent, labeled with metric name(s) above the axis
     for n, names in nrefs.items():
         ax.axvline(n, c='silver', ls='--', lw=1, zorder=-1)
         ax.text(n, 1.01, '/'.join(names), transform=ax.get_xaxis_transform(), 
@@ -7334,16 +7336,19 @@ def plot_dose_exponent_estimates(res, ax=None, title=None, min_valid=.8, color='
     else:
         fig = ax.get_figure()
     sns.despine(ax=ax)
+    # Summarize exponent estimates of all methods, keeping methods with enough valid draws
     summary = summarize_dose_bootstrap(res).loc['n_hat'].droplevel('item')
     summary = summary[summary['boot valid frac'] >= min_valid]
     lbkey, ubkey = [k for k in summary.columns if k.startswith('CI')]
     hasloo = 'loo' in res.index.unique('sample')
+    # One row per method: CI bar, observed value marker, and leave-one-out ticks
     for i, (method, row) in enumerate(summary.iterrows()):
         ax.plot([row[lbkey], row[ubkey]], [i, i], c=color, lw=2)
         ax.plot(row['observed'], i, 'o', c=color, mfc='w', ms=6)
         if hasloo:
             loo = res.loc['loo', ('n_hat', method, '')].values
             ax.plot(loo, np.full(loo.size, i + .25), '|', c=color, ms=5, alpha=.5)
+    # Label rows with method names (top to bottom), and add metric reference lines
     ax.set_yticks(range(len(summary)))
     ax.set_yticklabels(summary.index, fontsize=fs)
     ax.set_ylim(len(summary) - .5, -.5)
@@ -7355,8 +7360,8 @@ def plot_dose_exponent_estimates(res, ax=None, title=None, min_valid=.8, color='
     return fig
 
 
-def plot_dose_exponent_profile(P, DC, mu, se, res=None, model='hill_decay', ngrid=None, 
-                               ax=None, title=None, color='k', metrics=DOSE_METRICS, fs=10):
+def plot_dose_exponent_profile(P, DC, mu, se, res=None, model=DOSE_JOINT_MODEL, ngrid=None, 
+                               ax=None, title=None, color='k', metrics=DOSE_METRICS, fs=10, ci=DOSE_CI):
     '''
     Plot chi2 profile of joint dose model fit as a function of the equivalent exponent n,
     rescaled by the reduced chi2 of the best fit if > 1 (i.e. accounting for overdispersion).
@@ -7370,20 +7375,27 @@ def plot_dose_exponent_profile(P, DC, mu, se, res=None, model='hill_decay', ngri
     else:
         fig = ax.get_figure()
     sns.despine(ax=ax)
+    # Select conditions of both sweeps
     iDC, iP, _ = get_sweep_indexes(P, DC)
     ifit = np.unique(np.r_[iDC, iP])
+    # Compute chi2 profile over fixed exponents, and chi2 of free-n fit
     profile = profile_dose_exponent(P[ifit], DC[ifit], mu[ifit], se[ifit], ngrid=ngrid, model=model)
     free = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model)
+    # Express profile as chi2 increase w.r.t. best fit, rescaled by reduced chi2 if > 1
     dof = free['npts'] - free['nparams']
     scale = max(free['chi2'] / dof, 1.) if dof > 0 else 1.
     dchi2 = (profile - min(profile.min(), free['chi2'])) / scale
     ax.plot(dchi2.index, dchi2.values, c=color)
+    # Reference levels for 68% (Δχ² = 1) and 95% (Δχ² = 3.84) intervals on n
     for thr, ls in zip([1., 3.84], [':', '--']):
         ax.axhline(thr, c='k', ls=ls, lw=.8)
+    # Shade bootstrap 95% CI of the free-n estimate, if available
     if res is not None:
         boot = res.loc['boot', ('n_hat', f'joint {model}', '')].dropna()
         if not boot.empty:  # (joint fits may be skipped on bootstrap draws)
-            ax.axvspan(*boot.quantile([.025, .975]).values, fc=color, alpha=.15, label='bootstrap 95% CI')
+            alpha = (1 - ci) / 2
+            ax.axvspan(*boot.quantile([alpha, 1 - alpha]).values, fc=color, alpha=.15, 
+                       label=f'bootstrap {ci * 100:.0f}% CI')
             ax.legend(frameon=False, fontsize=fs - 2, loc='upper right')
     ax.set_ylim(0, max(10, min(dchi2.max(), 30)))
     ax.set_xlabel('equivalent exponent n', fontsize=fs)
@@ -7395,7 +7407,7 @@ def plot_dose_exponent_profile(P, DC, mu, se, res=None, model='hill_decay', ngri
 
 
 def plot_dose_bias_profile(res, methods=('fit|supra', 'pchip|supra'), ax=None, title=None,
-                           colors=None, metrics=DOSE_METRICS, fs=10, ci=.95, ylim=None):
+                           colors=None, metrics=DOSE_METRICS, fs=10, ci=DOSE_CI, ylim=None):
     '''
     Plot signed alignment bias between P sweep data and DC sweep predictions as a function
     of the equivalent exponent n: observed profile (line) and bootstrap percentile band,
@@ -7415,17 +7427,21 @@ def plot_dose_bias_profile(res, methods=('fit|supra', 'pchip|supra'), ax=None, t
         colors = dict(zip(methods, sns.color_palette('Dark2', len(methods))))
     alpha = (1 - ci) / 2
     for method in methods:
+        # Extract bias profiles (one column per exponent), and parse exponent values
         prof = res['bias_n'][method]
         n = np.array([float(k.split('=')[1]) for k in prof.columns])
+        # Observed profile, and pointwise bootstrap percentile band
         obs = prof.loc['observed'].iloc[0].values
         boot = prof.loc['boot']
         lb, ub = boot.quantile(alpha).values, boot.quantile(1 - alpha).values
+        # Zero-crossing exponent: observed value and bootstrap CI (shown in legend)
         n0 = res.loc['boot', ('n_hat', f'bias0 {method}', '')]
         n0obs = res.loc['observed', ('n_hat', f'bias0 {method}', '')].iloc[0]
         n0lb, n0ub = n0.quantile([alpha, 1 - alpha]).values
         label = f'{method.replace("|", ", ")}: $n_0$ = {n0obs:.2f} [{n0lb:.2f}, {n0ub:.2f}]'
         ax.fill_between(n, lb, ub, fc=colors[method], alpha=.2, lw=0)
         ax.plot(n, obs, c=colors[method], label=label)
+    # Zero-bias line: a correct exponent yields a profile crossing it
     ax.axhline(0, c='k', lw=.8)
     if ylim is not None:
         ax.set_ylim(*ylim)
@@ -7438,7 +7454,7 @@ def plot_dose_bias_profile(res, methods=('fit|supra', 'pchip|supra'), ax=None, t
     return fig
 
 
-def plot_metric_contrasts(res, ref=Label.ISPTA, axes=None, title=None, fs=10, height=3.5):
+def plot_metric_contrasts(res, ref=Label.ISPTA, axes=None, title=None, fs=10, height=3.5, ci=DOSE_CI):
     '''
     Forest plots of paired alignment error contrasts (delta_metric - delta_ref) across 
     predictors (rows), with one panel per error definition: observed value (marker) and 
@@ -7449,8 +7465,10 @@ def plot_metric_contrasts(res, ref=Label.ISPTA, axes=None, title=None, fs=10, he
     :param axes (optional): list of axes (one per error definition)
     :return: figure handle
     '''
+    # Compute paired error contrasts and win rates of each metric
     contrasts = get_metric_contrasts(res, ref=ref)
     winrates = get_metric_win_rates(res)
+    # Parse predictor kinds (rows) and error definitions (panels) from method labels
     methods = contrasts.columns.unique('method')
     kinds = list(dict.fromkeys(m.split('|')[0] for m in methods))
     errs = list(dict.fromkeys(m.split('|')[1] for m in methods))
@@ -7462,7 +7480,10 @@ def plot_metric_contrasts(res, ref=Label.ISPTA, axes=None, title=None, fs=10, he
     else:
         fig = axes[0].get_figure()
     axes = np.atleast_1d(axes)
+    # Vertical offsets to separate alternative metrics within each row
     dy = np.linspace(-.15, .15, len(others))
+    alpha = (1 - ci) / 2
+    # One panel per error definition, one row per predictor kind
     for ax, err in zip(axes, errs):
         sns.despine(ax=ax)
         for i, kind in enumerate(kinds):
@@ -7474,10 +7495,11 @@ def plot_metric_contrasts(res, ref=Label.ISPTA, axes=None, title=None, fs=10, he
                 boot = contrasts.loc['boot', (method, m)].dropna()
                 if boot.empty:
                     continue
-                lb, ub = boot.quantile([.025, .975]).values
+                lb, ub = boot.quantile([alpha, 1 - alpha]).values
                 ax.plot([lb, ub], [i + dy[j]] * 2, c=palette[m], lw=2)
                 ax.plot(obs, i + dy[j], 'o', c=palette[m], mfc='w', ms=5, 
                         label=f'δ({m.split(" ")[0]}) - δ({refname})' if i == 0 else None)
+            # Annotate win rate of reference metric on the right of each row
             if method in winrates.index:
                 ax.text(1.02, i, f'{winrates.loc[method, ref] * 100:.0f}%', 
                         transform=ax.get_yaxis_transform(), va='center', fontsize=fs - 2)
@@ -7486,6 +7508,7 @@ def plot_metric_contrasts(res, ref=Label.ISPTA, axes=None, title=None, fs=10, he
         ax.axvline(0, c='k', lw=1)
         ax.set_title(f'error: {err}', fontsize=fs)
         ax.set_xlabel('contrast (> 0 favors ref.)', fontsize=fs)
+    # Label rows, and add shared legend below panels
     axes[0].set_yticks(range(len(kinds)))
     axes[0].set_yticklabels([f'{k} predictor' for k in kinds], fontsize=fs)
     axes[0].set_ylim(len(kinds) - .5, -1.3)
@@ -7513,16 +7536,19 @@ def plot_dose_alignment_residuals(P, DC, mu, se, fit=None, kind='fit', metrics=D
     else:
         fig = ax.get_figure()
     sns.despine(ax=ax)
+    # Get sweep indexes, metric colors, and small horizontal offsets to separate metrics
     iDC, iP, shared = get_sweep_indexes(P, DC)
     palette = _get_dose_metric_palette(metrics)
     dx = np.linspace(-.012, .012, len(metrics))
     for j, m in enumerate(metrics):
+        # Project conditions onto metric's dose axis, and construct DC sweep predictor
         x = get_dose_coordinates(P, DC, metric=m)
         try:
             pred = make_dose_predictor(x[iDC], mu[iDC], kind, fit=fit)
         except (ValueError, RuntimeError) as e:
             logger.warning(f'{m}: {e}')
             continue
+        # Compute P sweep residuals (data - prediction), and plot them vs. pressure
         r = mu[iP] - pred(x[iP])
         ax.errorbar(P[iP] + dx[j], r, yerr=se[iP], fmt='o-', ms=4, lw=1, c=palette[m], 
                     label=m.split(' ')[0])
@@ -7563,11 +7589,14 @@ def plot_matched_dose_pairs(pairs, b, ykey=None, axes=None, ns=(1., 4.), palette
         fig = axes[0].get_figure()
     for ax in axes:
         sns.despine(ax=ax)
+    # Get duty cycles of each pair member, dose levels, and level colors
     lo, hi = pairs.attrs.get('DCs', ('low', 'high'))
     levels = pairs.index.unique('level')
     if palette is None:
         palette = dict(zip(levels, sns.color_palette('flare', len(levels))))
+    # Mean log2 pressure ratio within pairs, used to compute predicted pair differences
     dlog2P = pairs['dlog2P'].mean()
+    # Metric names associated with each plotted exponent
     names = {n: [m.split(' ')[0] for m, nm in DOSE_EXPONENTS.items() if nm == n] for n in [2.] + list(ns)}
     lstyles = dict(zip(ns, ['--', ':', '-.']))
     ylabel = ykey if ykey is not None else 'response'
@@ -7577,6 +7606,7 @@ def plot_matched_dose_pairs(pairs, b, ykey=None, axes=None, ns=(1., 4.), palette
     for lvl, gdata in pairs.groupby('level'):
         ax.scatter(gdata['y_highDC'], gdata['y_lowDC'], s=12, color=palette[lvl], alpha=.7, 
                    label=f'{lvl:g} W/cm2')
+    # Identity line (n = 2), and lines offset by the pair differences predicted for other n
     lims = np.array([min(ax.get_xlim()[0], ax.get_ylim()[0]), max(ax.get_xlim()[1], ax.get_ylim()[1])])
     ax.plot(lims, lims, c='k', lw=1, label=f'n = 2 ({"/".join(names[2.])})')
     for n in ns:
@@ -7592,11 +7622,14 @@ def plot_matched_dose_pairs(pairs, b, ykey=None, axes=None, ns=(1., 4.), palette
     # Right: pair differences vs PRF
     ax = axes[1]
     PRFs = np.sort(pairs.index.unique(Label.PRF))
+    # Small horizontal offsets (in log space) to separate levels
     offsets = dict(zip(levels, np.linspace(-.04, .04, len(levels))))
+    # Mean +/- SEM (across datasets) of pair differences per PRF, for each level
     for lvl, gdata in pairs.groupby('level'):
         agg = gdata['diff'].groupby(Label.PRF).agg(['mean', 'sem']).reindex(PRFs)
         ax.errorbar(agg.index * 10 ** offsets[lvl], agg['mean'], yerr=agg['sem'], fmt='o-', 
                     c=palette[lvl], ms=4, label=f'{lvl:g} W/cm2')
+    # Expected pair differences: zero for n = 2, b * (n - 2) * dlog2P otherwise
     ax.axhline(0, c='k', lw=1)
     for n in ns:
         ax.axhline(b * (n - 2) * dlog2P, c='k', lw=1, ls=lstyles[n])
@@ -7626,6 +7659,8 @@ def plot_matched_dose_prf_by_level(d, ykey=None, ax=None, title=None, colors=Non
     else:
         fig = ax.get_figure()
     sns.despine(ax=ax)
+    # Average the two pressure-duty cycle combinations within each (level, PRF, dataset), 
+    # then compute mean +/- SEM across datasets
     stats = (
         d.groupby(['level', 'PRF', 'group'])['y'].mean()
         .groupby(['level', 'PRF']).agg(['mean', 'sem'])
@@ -7633,6 +7668,7 @@ def plot_matched_dose_prf_by_level(d, ykey=None, ax=None, title=None, colors=Non
     levels = stats.index.unique('level')
     if colors is None:
         colors = dict(zip(levels, sns.color_palette('flare', len(levels))))
+    # Plot one curve per level, on a log PRF axis
     for lvl in levels:
         s = stats.loc[lvl]
         ax.errorbar(s.index, s['mean'], yerr=s['sem'], marker='o', capsize=3, 
@@ -7647,7 +7683,7 @@ def plot_matched_dose_prf_by_level(d, ykey=None, ax=None, title=None, colors=Non
     return fig
 
 
-def plot_matched_dose_bootstrap(res, axes=None, color='k', title=None, fs=10, ci=.95):
+def plot_matched_dose_bootstrap(res, axes=None, color='k', title=None, fs=10, ci=DOSE_CI):
     '''
     Plot bootstrap distributions of matched-dose model estimates:
         - left: equivalent dose exponent n, with reference exponents of candidate metrics
@@ -7666,12 +7702,14 @@ def plot_matched_dose_bootstrap(res, axes=None, color='k', title=None, fs=10, ci
     boot = res.loc['boot']
     for ax, key in zip(axes, ['n', 'PRF equiv. I_SPTA factor']):
         sns.despine(ax=ax)
+        # Bootstrap values (PRF factor shown on log2 scale, i.e. in I_SPTA doublings)
         vals = boot[key].astype(float).dropna()
         if key == 'PRF equiv. I_SPTA factor':
             vals = np.log2(vals)
             ref = np.log2(obs[key])
         else:
             ref = obs[key]
+        # Histogram of bootstrap values, observed value (line) and percentile CI (shaded)
         lb, ub = vals.quantile([alpha, 1 - alpha]).values
         ax.hist(vals, bins=40, color=color, alpha=.4)
         ax.axvline(ref, c=color, lw=2)
@@ -7681,10 +7719,12 @@ def plot_matched_dose_bootstrap(res, axes=None, color='k', title=None, fs=10, ci
             ax.set_xlabel('equivalent exponent n', fontsize=fs)
             ax.set_title(f'n = {ref:.2f} [{lb:.2f}, {ub:.2f}]', fontsize=fs, pad=22)
         else:
+            # References: no PRF effect (factor 1) and effect equivalent to doubling I_SPTA
             ax.axvline(0, c='silver', ls='--', lw=1)
             ax.axvline(1, c='silver', ls='--', lw=1)
             ax.text(1, 1.01, 'I_SPTA x2', transform=ax.get_xaxis_transform(), ha='center', 
                     va='bottom', fontsize=fs - 2)
+            # Label log2 ticks with linear fold-change values
             ticks = ax.get_xticks()
             ax.set_xticks(ticks)
             ax.set_xticklabels([f'{2 ** t:.2g}' for t in ticks])
@@ -7699,7 +7739,7 @@ def plot_matched_dose_bootstrap(res, axes=None, color='k', title=None, fs=10, ci
 
 
 def plot_matched_dose_sensitivity(results, counts=None, ref=None, axes=None, title=None, 
-                                  color='k', fs=10, ci=.95):
+                                  color='k', fs=10, ci=DOSE_CI, metrics=DOSE_METRICS):
     '''
     Plot matched-dose model estimates (equivalent exponent n and PRF equivalent I_SPTA 
     factor) across analysis variants (e.g. exclusion thresholds): observed value and 
@@ -7710,14 +7750,20 @@ def plot_matched_dose_sensitivity(results, counts=None, ref=None, axes=None, tit
     :param counts (optional): dataframe of sample counts per variant (rows), annotated 
         below the x-axis labels
     :param ref (optional): label of the reference variant (highlighted)
+    :param metrics: candidate dose metrics whose exponents are shown as reference lines
     :return: figure handle
     '''
     labels = list(results.keys())
+    # Group metric names by equivalent exponent (metrics sharing the same n share one line)
+    nrefs = {}
+    for m in metrics:
+        nrefs.setdefault(DOSE_EXPONENTS[m], []).append(m.split(' ')[0])
     if axes is None:
         fig, axes = plt.subplots(1, 2, figsize=(max(8, 2.2 * len(labels)), 3.8))
     else:
         fig = axes[0].get_figure()
     alpha = (1 - ci) / 2
+    # X-axis labels: variant names, optionally followed by sample counts
     xlabels = labels
     if counts is not None:
         xlabels = [
@@ -7725,6 +7771,7 @@ def plot_matched_dose_sensitivity(results, counts=None, ref=None, axes=None, tit
             for l in labels]
     for ax, key in zip(axes, ['n', 'PRF equiv. I_SPTA factor']):
         sns.despine(ax=ax)
+        # One column per variant: CI bar and observed value marker (reference variant in red)
         for i, l in enumerate(labels):
             res = results[l]
             obs = res.loc['observed', key].iloc[0]
@@ -7734,10 +7781,11 @@ def plot_matched_dose_sensitivity(results, counts=None, ref=None, axes=None, tit
             ax.plot(i, obs, 'o', c=c, mfc='w', ms=6)
         ax.set_xticks(range(len(labels)))
         ax.set_xticklabels(xlabels, fontsize=fs - 2)
+        # Reference lines: metric exponents (left), no effect and I_SPTA doubling (right)
         if key == 'n':
-            for n, names in {1.: 'P_SPTA', 2.: 'I_SPTA', 4.: 'I_SPTRMS'}.items():
+            for n, names in nrefs.items():
                 ax.axhline(n, c='silver', ls='--', lw=1, zorder=-1)
-                ax.text(1.01, n, names, transform=ax.get_yaxis_transform(), va='center', fontsize=fs - 2)
+                ax.text(1.01, n, '/'.join(names), transform=ax.get_yaxis_transform(), va='center', fontsize=fs - 2)
             ax.set_ylabel('equivalent exponent n', fontsize=fs)
         else:
             ax.set_yscale('log', base=2)

@@ -1401,11 +1401,17 @@ def get_fit_predictor(objfunc, popt, xref=None):
     :param xref (optional): reference input range used to freeze the correction offset
     :return: predictor function
     '''
+    # Get correction function of fit function (only defined for "corrected" functions)
     corrfunc = getattr(objfunc, 'corrfunc', None)
+    # If function is not corrected (or no reference range is given), simply evaluate it 
+    # with frozen parameters
     if corrfunc is None or xref is None:
         return lambda x: objfunc(x, *popt)
+    # Otherwise, get the raw (uncorrected) function wrapped by the "corrected" decorator
     rawfunc = objfunc.__wrapped__
+    # Compute correction offset once, over the reference input range
     yoffset = corrfunc(rawfunc(np.asarray(xref), *popt))
+    # Return predictor applying that fixed offset to raw function outputs
     return lambda x: rawfunc(np.asarray(x), *popt) - yoffset
 
 
@@ -1420,7 +1426,9 @@ def hill(x, y0, A, K, h):
     :param h: Hill coefficient
     :return: output value(s)
     '''
+    # Raise (non-negative) input to Hill coefficient
     xh = np.power(np.maximum(x, 0), h)
+    # Saturating response: y0 at x = 0, y0 + A/2 at x = K, y0 + A as x -> inf
     return y0 + A * xh / (np.power(K, h) + xh)
 
 
@@ -1436,6 +1444,8 @@ def hill_decay(x, y0, A, K, h, r):
     :param r: exponential decay rate
     :return: output value(s)
     '''
+    # Zero-offset Hill rise, damped by an exponential decay at high inputs, plus offset
+    # (r = 0 reduces to a pure Hill function)
     return hill(x, 0, A, K, h) * np.exp(-r * np.maximum(x, 0)) + y0
 
 
@@ -1443,21 +1453,27 @@ def get_hill_params(x, y):
     ''' Initial guess for Hill fit parameters '''
     x, y = np.asarray(x), np.asarray(y)
     xpos = x[x > 0]
+    # Offset: min output; amplitude: output range; half-activation: median positive input; 
+    # Hill coefficient: 2
     return [y.min(), np.ptp(y), np.median(xpos) if xpos.size else 1., 2.]
 
 
 def get_hill_bounds(x, y):
     ''' Bounds for Hill fit parameters '''
+    # Offset: unbounded; amplitude: positive; half-activation: strictly positive; 
+    # Hill coefficient: between 0.3 and 20
     return ([-np.inf, 0, 1e-9, .3], [np.inf, np.inf, np.inf, 20.])
 
 
 def get_hill_decay_params(x, y):
     ''' Initial guess for Hill-decay fit parameters '''
+    # Hill parameters, plus a weak decay rate (10% decay rate per input range)
     return get_hill_params(x, y) + [.1 / np.ptp(x)]
 
 
 def get_hill_decay_bounds(x, y):
     ''' Bounds for Hill-decay fit parameters '''
+    # Hill bounds, plus non-negative decay rate
     lb, ub = get_hill_bounds(x, y)
     return (lb + [0], ub + [np.inf])
 

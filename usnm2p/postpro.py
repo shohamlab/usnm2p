@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-15 10:13:54
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-12-02 15:58:17
+# @Last Modified time: 2026-12-14 10:12:58
 
 ''' Collection of utilities to process fluorescence signals outputed by suite2p. '''
 
@@ -5919,32 +5919,18 @@ def fit_raster_artifact(y, yb, fidx, npre=3, nharmonics=5, time_df=20, ridge=1e-
         name=f'{y.name} predicted scan artifact',
     )
 
+
 # ---------------------------------------------------------------------------------------
 # Dose metric alignment analysis
 # ---------------------------------------------------------------------------------------
 # Rationale: with a two-sweep design (P sweep at fixed DC, DC sweep at fixed P), a dose metric 
 # of the form P^a * DC^b is only identifiable up to monotonic transforms, i.e. only the ratio 
 # n = a / b is constrained by the data. Candidate metrics therefore map onto an "equivalent 
-# exponent" n of the normalized dose (P / Pref)^n * DC, and metrics sharing the same n 
-# (e.g. I_SPTA and P_SPTRMS) cannot be discriminated by this design. The functions below
-# estimate n continuously and quantify the robustness of the metric ranking to the choice of 
-# predictor function, error definition and dataset sampling.
-
-# Equivalent exponent n of the normalized dose (P / Pref)^n * DC for each candidate metric
-DOSE_EXPONENTS = {
-    Label.PSPTA: 1.,    # P * DC
-    Label.PSPTRMS: 2.,  # P * sqrt(DC) = (P^2 * DC)^1/2
-    Label.ISPTA: 2.,    # P^2 * DC
-    Label.ISPTRMS: 4.,  # P^2 * sqrt(DC) = (P^4 * DC)^1/2
-}
-
-# Default candidate metrics, predictor kinds and alignment error definitions
-DOSE_METRICS = (Label.PSPTA, Label.ISPTA, Label.ISPTRMS)
-DOSE_PREDICTORS = ('fit', 'hill_decay', 'pchip', 'linear')
-DOSE_NONPARAM_PREDICTORS = ('pchip', 'linear')
-DOSE_ERRORS = ('sem', 'sem_noshared', 'rmse_rel')
-DOSE_NGRID = np.round(np.arange(.5, 6.01, .1), 2)
-
+# exponent" n of the normalized dose (P / Pref)^n * DC (see DOSE_EXPONENTS in constants), and 
+# metrics sharing the same n (e.g. I_SPTA and P_SPTRMS) cannot be discriminated by this design.
+# The functions below estimate n and test candidate metrics, mainly via the signed bias between 
+# P sweep responses and DC sweep predictions (compute_dose_bias), with uncertainty estimated by 
+# resampling datasets (bootstrap_dose_alignment).
 
 def get_perdataset_stats(data, ykeys, hue=Label.ROI_RESP_TYPE, add_global=True, params=None):
     '''
@@ -5960,29 +5946,40 @@ def get_perdataset_stats(data, ykeys, hue=Label.ROI_RESP_TYPE, add_global=True, 
     :return: (hue, dataset, run)-indexed dataframe with run parameters, ROI count, and mean 
         and SEM (across ROIs) of each output variable
     '''
+    # Cast ykeys to iterable if needed, and set default params if not provided
     ykeys = as_iterable(ykeys)
     if params is None:
         params = [Label.P, Label.DC]
 
+    # Define aggregation function to compute per-dataset, per-run stats on input dataframe
     def agg(df):
+        # Group dataframe by dataset and run
         gby = df.groupby([Label.DATASET, Label.RUN])
+        # Select first values of input params for each group
         out = gby[list(params)].first()
+        # Add ROI count for each group
         out[Label.ROI_COUNT] = (df
             .reset_index(Label.ROI)
             .groupby([Label.DATASET, Label.RUN])[Label.ROI]
-            .nunique())
+            .nunique()
+        )
+        # Add mean and SEM of each output variable for each group
         for yk in ykeys:
             mu_key, sem_key = get_propagg_keys(yk)
             out[mu_key] = gby[yk].mean()
             out[sem_key] = gby[yk].sem()
+        # Return
         return out
 
+    # Compute per-dataset stats for each hue category and optionally for all ROIs
     parts = {}
     if hue is not None:
         for k, gdata in data.groupby(hue):
             parts[k] = agg(gdata)
     if hue is None or add_global:
         parts['all'] = agg(data)
+    
+    # Concatenate as dataframe and return
     return pd.concat(parts, names=[hue if hue is not None else 'group'])
 
 
@@ -5996,7 +5993,9 @@ def get_mouse_id(dataset, with_date=True):
         unique animal IDs reused across imaging sessions (e.g. "TR1684")
     :return: mouse identifier
     '''
+    # Split by "_"
     tokens = dataset.split('_')
+    # Return extracted mouse ID (or mouseID_date) 
     return '_'.join(tokens[:2]) if with_date else tokens[1]
 
 
@@ -6009,14 +6008,20 @@ def get_dataset_arrays(pdstats, ykey):
     :return: dictionary with run-level P and DC vectors, (ndatasets x nruns) arrays of 
         ROI-average means and ROI counts, dataset and run labels
     '''
+    # Get key of ROI-average mean column for output variable
     mu_key, _ = get_propagg_keys(ykey)
+    # Check that each run index corresponds to the same (P, DC) condition in all datasets
     nuniq = pdstats[[Label.P, Label.DC]].groupby(Label.RUN).nunique()
     if (nuniq > 1).any().any():
         raise ValueError('inconsistent (P, DC) parameters across datasets for identical run index')
+    # Reshape ROI-average means into (dataset x run) array (NaN where a run is missing)
     M = pdstats[mu_key].unstack(Label.RUN)
+    # Reshape ROI counts into matching array, with zero counts for missing runs
     C = pdstats[Label.ROI_COUNT].unstack(Label.RUN).reindex_like(M)
     C = C.where(M.notna(), 0.).fillna(0.)
+    # Extract (P, DC) parameters of each run, in column order
     params = pdstats[[Label.P, Label.DC]].groupby(Label.RUN).first().loc[M.columns]
+    # Return as dictionary of numpy arrays and labels
     return dict(
         P=params[Label.P].values.astype(float), 
         DC=params[Label.DC].values.astype(float),
@@ -6037,12 +6042,17 @@ def aggregate_dataset_arrays(M, C, idx=None):
     :param idx (optional): dataset indexes to aggregate (may contain repeats, for resampling)
     :return: 2-tuple with mean and SEM vectors
     '''
+    # Select datasets to aggregate, if specified (repeated indexes count multiple times)
     if idx is not None:
         M, C = M[idx], C[idx]
+    # Identify valid (non-missing) entries, and use ROI counts as weights for those
     valid = ~np.isnan(M)
     W = np.where(valid, C, 0.)
+    # Compute ROI-weighted mean across datasets for each run
     mu = np.sum(W * np.nan_to_num(M), axis=0) / W.sum(axis=0)
+    # Compute inter-dataset SEM for each run (unweighted, over valid datasets)
     sem = np.nanstd(M, axis=0, ddof=1) / np.sqrt(valid.sum(axis=0))
+    # Return
     return mu, sem
 
 
@@ -6057,12 +6067,17 @@ def get_sweep_indexes(P, DC, p_ref=P_REF, dc_ref=DC_REF):
         - P sweep indexes (DC = DCref), sorted by P
         - boolean mask of P sweep points shared with the DC sweep (P = 0 and P = Pref)
     '''
+    # Identify P = 0 run (no stimulus), used as zero-dose anchor of the DC sweep
     i0 = np.where(P == 0)[0]
+    # Identify DC sweep runs (P = Pref), sorted by DC, and prepend zero-dose anchor
     iDC = np.where(np.isclose(P, p_ref))[0]
     iDC = np.r_[i0, iDC[np.argsort(DC[iDC])]]
+    # Identify P sweep runs (DC = DCref), sorted by P
     iP = np.where(np.isclose(DC, dc_ref))[0]
     iP = iP[np.argsort(P[iP])]
+    # Flag P sweep runs that also belong to the DC sweep (P = 0 and (Pref, DCref))
     shared = np.isin(iP, iDC)
+    # Return
     return iDC, iP, shared
 
 
@@ -6077,9 +6092,12 @@ def get_dose_coordinates(P, DC, metric=None, n=None):
     :param n: equivalent exponent (used if metric is None)
     :return: dose vector
     '''
+    # Cast inputs to float arrays
     P, DC = np.asarray(P, dtype=float), np.asarray(DC, dtype=float)
+    # If no metric is given, return normalized dose (P / Pref)^n * DC (with DC in fraction)
     if metric is None:
         return (P / P_REF) ** n * DC * 1e-2
+    # Otherwise, return dose metric in physical units
     return np.asarray(get_dose_metric(P, DC, metric), dtype=float)
 
 
@@ -6096,17 +6114,23 @@ def make_dose_predictor(x, y, kind, fit=None):
     :return: predictor function
     '''
     from scipy.interpolate import PchipInterpolator
+    # Sort reference data by dose
     order = np.argsort(x)
     x, y = np.asarray(x)[order], np.asarray(y)[order]
+    # Non-parametric predictors: interpolate between reference points, and clip query doses 
+    # to the reference range (i.e. constant extrapolation beyond the range)
     if kind in DOSE_NONPARAM_PREDICTORS:
         if kind == 'pchip':
             interp = PchipInterpolator(x, y, extrapolate=False)
         else:
             interp = interp1d(x, y, kind='linear')
         return lambda xx: interp(np.clip(xx, x[0], x[-1]))
+    # Parametric predictors: resolve fit function ("fit" = line-specific function from fit table)
     fitkind = fit if kind == 'fit' else kind
     if fitkind is None:
         raise ValueError('fit function must be provided for "fit" predictor')
+    # Fit function to reference data, and return predictor with fit parameters frozen 
+    # (including the offset of "corrected" fit functions, evaluated on reference doses)
     popt, _, _, objfunc = compute_fit(x, y, fitkind)
     return get_fit_predictor(objfunc, popt, xref=x)
 
@@ -6125,8 +6149,10 @@ def compute_alignment_errors(y, ypred, s, shared, yrange):
         - sem_noshared: same, excluding points shared with the reference sweep
         - rmse_rel: root mean squared error normalized by reference output range
     '''
+    # Compute residuals, and absolute SEM-normalized residuals
     r = y - ypred
     z = np.abs(r / s)
+    # Return dictionary of error definitions
     return {
         'sem': np.mean(z),
         'sem_noshared': np.mean(z[~shared]),
@@ -6134,15 +6160,17 @@ def compute_alignment_errors(y, ypred, s, shared, yrange):
     }
 
 
-def _floor_sem(s, rel=.1):
+def _floor_sem(s, rel=DOSE_SEM_FLOOR_REL):
     ''' Floor SEM vector to a fraction of its median, to avoid exploding weights '''
     s = np.asarray(s, dtype=float)
+    # Compute floor value as fraction of median SEM
     floor = rel * np.nanmedian(s)
+    # Replace SEMs below floor (or non-finite) by floor value
     return np.where(np.isfinite(s) & (s > floor), s, floor)
 
 
-def fit_joint_dose_model(P, DC, y, s, model='hill_decay', n=None, n_bounds=(.25, 8.), 
-                         n0s=(1., 2., 4.)):
+def fit_joint_dose_model(P, DC, y, s, model=DOSE_JOINT_MODEL, n=None, n_bounds=DOSE_JOINT_N_BOUNDS, 
+                         n0s=DOSE_JOINT_N0S, kquantiles=DOSE_JOINT_K_QUANTILES):
     '''
     Fit a single dose-response function y = f((P / Pref)^n * DC) jointly to all conditions 
     (i.e. both sweeps), weighted by SEMs, either at fixed n or with n as a free parameter.
@@ -6152,29 +6180,39 @@ def fit_joint_dose_model(P, DC, y, s, model='hill_decay', n=None, n_bounds=(.25,
     :param n: fixed equivalent exponent (if None, n is fitted)
     :param n_bounds: bounds on n (if fitted)
     :param n0s: initial guesses for n (multi-start, if fitted)
+    :param kquantiles: dose quantiles used as initial guesses of half-activation dose (multi-start)
     :return: dictionary with n, chi2, number of points, number of parameters, and parameters
     '''
+    # Get model function, and functions providing initial guesses and bounds of its parameters
     objfunc, initfunc, boundsfunc = get_fit_functions(model)
+    # Floor SEMs to avoid exploding weights for near-zero SEMs
     s = _floor_sem(s)
+    # Initialize best fit (lowest chi2) across starting points
     best = dict(n=np.nan, chi2=np.inf, npts=len(y), popt=None, nparams=np.nan)
+    # Starting values of n: fixed value, or multiple initial guesses if n is fitted
     starts = [n] if n is not None else list(n0s)
     for n0 in starts:
+        # Project conditions onto normalized dose axis for that starting value of n, and get 
+        # initial guesses and bounds of model parameters on that axis
         x0 = get_dose_coordinates(P, DC, n=n0)
         p0 = list(initfunc(x0, y))
         lb, ub = boundsfunc(x0, y)
         lb, ub = list(lb), list(ub)
-        # Multi-start over half-activation dose
-        for qK in (.25, .5, .75):
+        # Multi-start over half-activation dose (3rd model parameter, K)
+        for qK in kquantiles:
             p0[2] = np.quantile(x0[x0 > 0], qK)
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter('ignore')
                     if n is not None:
+                        # Fixed n: fit model parameters on fixed dose axis (SEM-weighted)
                         popt, _ = curve_fit(
                             objfunc, x0, y, p0, sigma=s, bounds=(lb, ub), maxfev=20000)
                         ypred = objfunc(x0, *popt)
                         nfit = n
                     else:
+                        # Free n: wrap model so that n (last parameter) defines the dose axis, 
+                        # and fit all parameters jointly (SEM-weighted)
                         f = lambda PD, *p: objfunc(
                             get_dose_coordinates(PD[0], PD[1], n=p[-1]), *p[:-1])
                         popt, _ = curve_fit(
@@ -6183,14 +6221,17 @@ def fit_joint_dose_model(P, DC, y, s, model='hill_decay', n=None, n_bounds=(.25,
                         ypred = f(np.vstack((P, DC)), *popt)
                         nfit = popt[-1]
             except (RuntimeError, ValueError):
+                # Skip starting points for which the fit fails
                 continue
+            # Compute chi2 of fit, and keep fit if it improves over previous starting points
             chi2 = np.sum(((y - ypred) / s) ** 2)
             if chi2 < best['chi2']:
                 best = dict(n=nfit, chi2=chi2, npts=len(y), popt=popt, nparams=len(popt))
+    # Return best fit
     return best
 
 
-def profile_dose_exponent(P, DC, y, s, ngrid=None, model='hill_decay'):
+def profile_dose_exponent(P, DC, y, s, ngrid=None, model=DOSE_JOINT_MODEL):
     '''
     Compute chi2 profile of joint dose model fit across a grid of fixed equivalent exponents
 
@@ -6198,6 +6239,7 @@ def profile_dose_exponent(P, DC, y, s, ngrid=None, model='hill_decay'):
     '''
     if ngrid is None:
         ngrid = DOSE_NGRID
+    # Fit joint model at each fixed value of n, and collect chi2 values
     chi2 = [fit_joint_dose_model(P, DC, y, s, model=model, n=n)['chi2'] for n in ngrid]
     return pd.Series(chi2, index=pd.Index(ngrid, name='n'), name='chi2')
 
@@ -6210,29 +6252,33 @@ def get_isoresponse_exponents(P, DC, y, iDC, iP, p_ref=P_REF, dc_ref=DC_REF):
 
     :return: series of n estimates indexed by pressure (NaN if response out of DC sweep range)
     '''
-    DCeff = np.where(P == 0, 0., DC)  # P = 0 run serves as DC = 0 anchor
+    # Extract DC sweep responses and duty cycles (P = 0 run serves as DC = 0 anchor)
+    DCeff = np.where(P == 0, 0., DC)
     yd, dcd = y[iDC], DCeff[iDC]
+    # Restrict DC sweep to its rising part (up to its maximum), and enforce monotonicity
+    # so that it can be inverted (response -> duty cycle)
     k = np.argmax(yd) + 1
     yd, dcd = np.maximum.accumulate(yd[:k]), dcd[:k]
     isinc = np.r_[True, np.diff(yd) > 0]
     yd, dcd = yd[isinc], dcd[isinc]
     out = {}
+    # For each intermediate P sweep point (0 < P < Pref)
     for i in iP:
         if not (0 < P[i] < p_ref):
             continue
+        # Skip if response falls outside the range of the (rising) DC sweep
         if len(yd) < 2 or y[i] <= yd[0] or y[i] >= yd[-1]:
             out[P[i]] = np.nan
             continue
+        # Find duty cycle yielding the same response on the DC sweep, by linear interpolation
         dceq = np.interp(y[i], yd, dcd)
+        # Solve DCeq = DCref * (P / Pref)^n for n
         out[P[i]] = np.log(dceq / dc_ref) / np.log(P[i] / p_ref) if dceq > 0 else np.nan
     return pd.Series(out, name='n', dtype=float)
 
 
-DOSE_BIAS_SUBSETS = ('supra', 'noshared')
-
-
 def compute_dose_bias(P, DC, mu, se, iDC, iP, fit=None, kinds=DOSE_PREDICTORS, ngrid=None,
-                      pmin=.4, nmetrics=None, p_ref=P_REF):
+                      pmin=DOSE_BIAS_PMIN, nmetrics=None, p_ref=P_REF):
     '''
     Compute signed alignment bias between P sweep data and DC sweep predictions, as a
     function of the equivalent dose exponent n.
@@ -6241,7 +6287,7 @@ def compute_dose_bias(P, DC, mu, se, iDC, iP, fit=None, kinds=DOSE_PREDICTORS, n
     along the dose axis (too far right for n too small, too far left for n too large), yielding
     a systematic, sign-consistent misalignment rather than added scatter. The mean signed
     SEM-normalized residual separates this bias from noise (for a correct exponent, it is
-    centered on zero, whereas the mean absolute residual is ~0.8 under pure noise).
+    centered on zero, whereas the mean absolute residual is of order 1 under pure noise).
 
     Since DC sweep doses (P = Pref) do not depend on n, a single DC predictor is constructed
     per predictor kind and evaluated at the n-dependent P sweep doses. While P sweep points
@@ -6261,38 +6307,48 @@ def compute_dose_bias(P, DC, mu, se, iDC, iP, fit=None, kinds=DOSE_PREDICTORS, n
         - ("n_hat", "bias0 <kind>|<subset>", ""): exponent at which bias crosses zero
           (NaN if no crossing within grid)
         with subsets "supra" (pmin <= P < Pref) and "noshared" (0 < P < Pref), and with 
-        "_unw" variants of each subset in which residuals are not SEM-weighted but normalized 
+        "_unw" variants of each subset in which residuals are not SEM-normalized but normalized 
         by the range of the DC sweep response (i.e. fraction of response range)
     '''
     if ngrid is None:
         ngrid = DOSE_NGRID
     if nmetrics is None:
         nmetrics = {}
+    # Extract P sweep conditions, responses and (floored) SEMs
     Pp, DCp, yp, sp = P[iP], DC[iP], mu[iP], _floor_sem(se)[iP]
+    # Define P sweep subsets on which bias is computed (excluding points shared with DC sweep)
     masks = {
         'supra': (Pp >= pmin - 1e-6) & (Pp < p_ref - 1e-6),
         'noshared': (Pp > 0) & (Pp < p_ref - 1e-6),
     }
-    # Residual normalization: SEM-weighted, or unweighted (scaled by DC response range)
+    # Residual normalization: by SEM, or by DC response range (no SEM normalization)
     yrange = np.ptp(mu[iDC])
     norms = {'': sp, '_unw': np.full_like(sp, yrange if yrange > 0 else np.nan)}
     # DC sweep doses (n-independent, P = 0 anchor mapped to zero dose)
     xDC = np.where(P[iDC] == 0, 0., DC[iDC] * 1e-2)
     out = {}
+    # For each predictor kind
     for kind in kinds:
+        # Construct DC sweep predictor once (DC sweep doses do not depend on n)
         try:
             pred = make_dose_predictor(xDC, mu[iDC], kind, fit=fit)
         except (ValueError, RuntimeError, TypeError):
             pred = None
+        # Define function computing mean normalized residual of P sweep subset at a given n
         def get_bias(n, mask, norm):
             if pred is None or not mask.any():
                 return np.nan
+            # Project P sweep points onto normalized dose axis for that n
             x = get_dose_coordinates(Pp[mask], DCp[mask], n=n)
+            # Mean of normalized residuals (data - DC sweep prediction)
             return np.mean((yp[mask] - pred(x)) / norm[mask])
+        # For each combination of P sweep subset and residual normalization
         for (subset, mask), (suffix, norm) in product(masks.items(), norms.items()):
             mkey = f'{kind}|{subset}{suffix}'
+            # Bias at the exponent of each candidate metric
             for m, n in nmetrics.items():
                 out[('bias', mkey, m)] = get_bias(n, mask, norm)
+            # Bias profile across the grid of exponents
             prof = np.array([get_bias(n, mask, norm) for n in ngrid])
             for n, b in zip(ngrid, prof):
                 out[('bias_n', mkey, f'n={n:g}')] = b
@@ -6305,11 +6361,12 @@ def compute_dose_bias(P, DC, mu, se, iDC, iP, fit=None, kinds=DOSE_PREDICTORS, n
                 i = icross[0]
                 n0 = ng[i] - pr[i] * (ng[i + 1] - ng[i]) / (pr[i + 1] - pr[i])
             out[('n_hat', f'bias0 {mkey}', '')] = n0
+    # Return
     return out
 
 
 def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=DOSE_PREDICTORS, 
-                           model='hill_decay', ngrid=None, p_ref=P_REF, dc_ref=DC_REF, bias_pmin=.4,
+                           model=DOSE_JOINT_MODEL, ngrid=None, p_ref=P_REF, dc_ref=DC_REF, bias_pmin=DOSE_BIAS_PMIN,
                            joint=True):
     '''
     Run the full set of dose alignment analyses on a single set of condition-level 
@@ -6332,8 +6389,8 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
         - ("n_hat", "argmin <predictor>", ""): n minimizing SEM-normalized alignment error 
           with non-parametric predictors
         - ("n_hat", "iso P=<P>", ""): model-free iso-response exponents
-        - ("bias", "<predictor>|<subset>", metric): signed SEM-normalized alignment bias
-          per metric (see compute_dose_bias)
+        - ("bias", "<predictor>|<subset>", metric): signed alignment bias per metric 
+          (see compute_dose_bias)
         - ("bias_n", "<predictor>|<subset>", "n=<n>"): signed bias profile across exponents
         - ("n_hat", "bias0 <predictor>|<subset>", ""): exponent at which signed bias vanishes
     '''
@@ -6343,15 +6400,19 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
     valid = np.isfinite(mu)
     if not valid.all():
         P, DC, mu, se = P[valid], DC[valid], mu[valid], se[valid]
+    # Get DC and P sweep indexes, and flags of P sweep points shared with DC sweep
     iDC, iP, shared = get_sweep_indexes(P, DC, p_ref=p_ref, dc_ref=dc_ref)
+    # Get (floored) SEMs of P sweep points, and range of DC sweep response
     se_P = _floor_sem(se)[iP]
     yrange = np.ptp(mu[iDC])
     out = {}
 
     # Alignment errors of DC sweep predictor evaluated on P sweep, per metric and predictor
     for metric in metrics:
+        # Project all conditions onto metric's dose axis
         x = get_dose_coordinates(P, DC, metric=metric)
         for kind in kinds:
+            # Construct predictor from DC sweep, and evaluate it at P sweep doses
             try:
                 pred = make_dose_predictor(x[iDC], mu[iDC], kind, fit=fit)
                 errs = compute_alignment_errors(mu[iP], pred(x[iP]), se_P, shared, yrange)
@@ -6365,11 +6426,13 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
     jkey = f'joint {model}'
     nrefs = sorted(set(DOSE_EXPONENTS[m] for m in metrics))
     if joint:
+        # Fit model to all conditions of both sweeps, with free n
         ifit = np.unique(np.r_[iDC, iP])
         free = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model)
         out[('n_hat', jkey, '')] = free['n']
         dof = free['npts'] - free['nparams']
         out[('redchi2', jkey, '')] = free['chi2'] / dof if dof > 0 else np.nan
+        # Refit at each metric's exponent, and compute chi2 increase w.r.t. free fit
         for n in nrefs:
             fixed = fit_joint_dose_model(P[ifit], DC[ifit], mu[ifit], se[ifit], model=model, n=n)
             out[('dchi2', jkey, f'n={n:g}')] = fixed['chi2'] - free['chi2']
@@ -6380,6 +6443,7 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
             out[('dchi2', jkey, f'n={n:g}')] = np.nan
 
     # Exponent minimizing alignment error with non-parametric predictors
+    # (scan of unsigned SEM-normalized error over the grid of exponents)
     for kind in DOSE_NONPARAM_PREDICTORS:
         errs = []
         for n in ngrid:
@@ -6400,6 +6464,7 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
         P, DC, mu, se, iDC, iP, fit=fit, kinds=kinds, ngrid=ngrid, pmin=bias_pmin,
         nmetrics={m: DOSE_EXPONENTS[m] for m in metrics}))
 
+    # Assemble results into (quantity, method, item)-indexed series, and return
     s = pd.Series(out, dtype=float)
     s.index.names = ['quantity', 'method', 'item']
     return s
@@ -6407,8 +6472,10 @@ def analyze_dose_alignment(P, DC, mu, se, fit=None, metrics=DOSE_METRICS, kinds=
 
 def _analyze_dose_alignment_quiet(*args, **kwargs):
     ''' Run analyze_dose_alignment with logging and warnings silenced '''
+    # Store current logging level and raise it to ERROR
     level = logger.level
     logger.setLevel(logging.ERROR)
+    # Run analysis with warnings silenced, and restore logging level afterwards
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
@@ -6417,7 +6484,7 @@ def _analyze_dose_alignment_quiet(*args, **kwargs):
         logger.setLevel(level)
 
 
-def bootstrap_dose_alignment(pdstats, ykey, nboot=500, resample='dataset', loo=True, 
+def bootstrap_dose_alignment(pdstats, ykey, nboot=DOSE_NBOOT, resample='dataset', loo=True, 
                              seed=0, n_jobs=1, joint_boot=True, **kwargs):
     '''
     Assess robustness of dose alignment analyses by resampling datasets (or mice) with 
@@ -6438,19 +6505,23 @@ def bootstrap_dose_alignment(pdstats, ykey, nboot=500, resample='dataset', loo=T
     :return: dataframe of analysis results, indexed by (sample type, sample ID), with 
         sample type in ("observed", "boot", "loo")
     '''
+    # Reshape per-dataset stats into (dataset x run) arrays
     arr = get_dataset_arrays(pdstats, ykey)
     P, DC, M, C = arr['P'], arr['DC'], arr['M'], arr['C']
     datasets = arr['datasets']
+    # Define resampling unit of each dataset (dataset itself, or mouse)
     if resample == 'dataset':
         units = datasets
     elif resample == 'mouse':
         units = np.array([get_mouse_id(d) for d in datasets])
     else:
         raise ValueError(f'invalid resampling unit: "{resample}"')
+    # Map each unique unit to the indexes of its datasets
     uunits = np.unique(units)
     unit_idxs = {u: np.where(units == u)[0] for u in uunits}
 
-    # Construct dataset index sets for each sample
+    # Construct dataset index sets for each sample: observed (all datasets), bootstrap draws 
+    # (units sampled with replacement) and leave-one-out (all units but one)
     rng = np.random.default_rng(seed)
     samples = {('observed', 0): None}
     for b in range(nboot):
@@ -6465,20 +6536,25 @@ def bootstrap_dose_alignment(pdstats, ykey, nboot=500, resample='dataset', loo=T
         f'({nboot} {resample}-level bootstrap draws{", leave-one-out" if loo else ""}) '
         f'from {len(datasets)} datasets ({uunits.size} {resample} units)...')
 
+    # Define function running all analyses on a given sample
     def run(key, idx):
+        # Aggregate selected datasets into condition-level mean and SEM
         with warnings.catch_warnings():
             # (conditions present in a single resampled dataset have undefined SEM)
             warnings.simplefilter('ignore', RuntimeWarning)
             mu, se = aggregate_dataset_arrays(M, C, idx=idx)
+        # Run analyses (skipping joint fits on bootstrap draws if joint_boot is False)
         joint = joint_boot or key[0] != 'boot'
         return _analyze_dose_alignment_quiet(P, DC, mu, se, joint=joint, **kwargs)
 
+    # Run analyses on all samples, serially or in parallel
     if n_jobs == 1:
         results = [run(key, idx) for key, idx in tqdm(samples.items())]
     else:
         from joblib import Parallel, delayed
         results = Parallel(n_jobs=n_jobs)(delayed(run)(key, idx) for key, idx in samples.items())
     
+    # Assemble results into (sample type, sample ID)-indexed dataframe, and return
     res = pd.concat(results, axis=1, keys=list(samples.keys())).T
     res.index.names = ['sample', 'sample ID']
     return res
@@ -6492,12 +6568,16 @@ def get_metric_win_rates(res, sample='boot'):
     :param res: dose alignment results dataframe (output of bootstrap_dose_alignment)
     :return: (method x metric) dataframe of win rates
     '''
+    # Extract alignment errors of selected sample type
     delta = res.loc[sample, 'delta']
     rates = {}
+    # For each (predictor, error) method
     for method in delta.columns.unique('method'):
+        # Keep samples with valid errors for all metrics
         d = delta[method].dropna(how='any')
         if len(d) == 0:
             continue
+        # Identify metric with lowest error in each sample, and compute frequency of each metric
         winners = d.idxmin(axis=1)
         rates[method] = winners.value_counts(normalize=True).reindex(d.columns, fill_value=0.)
     rates = pd.DataFrame(rates).T
@@ -6515,6 +6595,7 @@ def get_metric_contrasts(res, ref=Label.ISPTA):
     '''
     delta = res['delta']
     out = {}
+    # For each method and alternative metric, compute error difference w.r.t. reference metric
     for method in delta.columns.unique('method'):
         d = delta[method]
         for m in d.columns:
@@ -6525,16 +6606,19 @@ def get_metric_contrasts(res, ref=Label.ISPTA):
     return out
 
 
-def summarize_dose_bootstrap(res, ci=.95):
+def summarize_dose_bootstrap(res, ci=DOSE_CI):
     '''
     Summarize dose alignment bootstrap results: observed value, bootstrap median and 
     percentile confidence interval, and leave-one-out range, for each quantity
 
     :return: summary dataframe
     '''
+    # Tail probability on each side of the confidence interval
     alpha = (1 - ci) / 2
+    # Extract observed values and bootstrap samples
     obs = res.loc['observed'].iloc[0]
     boot = res.loc['boot']
+    # Compute observed value, bootstrap median, percentile CI and fraction of valid draws
     summary = pd.DataFrame({
         'observed': obs,
         'boot median': boot.median(),
@@ -6542,6 +6626,7 @@ def summarize_dose_bootstrap(res, ci=.95):
         f'CI{ci * 100:.0f} ub': boot.quantile(1 - alpha),
         'boot valid frac': boot.notna().mean(),
     })
+    # Add leave-one-out range, if available
     if 'loo' in res.index.unique('sample'):
         loo = res.loc['loo']
         summary['LOO min'] = loo.min()
@@ -6572,8 +6657,12 @@ def get_matched_dose_frame(df, ykey, units=None, level_decimals=0, extra=None):
         {name in output frame (must be a valid formula term): column key in input}
     :return: dataframe with response, log-transformed dose parameters and grouping columns
     '''
+    # Get key of ROI-average mean column, and dataset of each run
     mu_key, _ = get_propagg_keys(ykey)
     datasets = df.index.get_level_values(Label.DATASET)
+    # Assemble frame with response, log-transformed dose parameters (used as model predictors),
+    # raw parameters, matched dose level (rounded I_SPTA), run ID, and grouping columns 
+    # (dataset as random-effect group, and resampling unit)
     out = pd.DataFrame({
         'y': df[mu_key].values,
         'log2I': np.log2(df[Label.ISPTA].values),
@@ -6587,9 +6676,11 @@ def get_matched_dose_frame(df, ykey, units=None, level_decimals=0, extra=None):
         'group': datasets,
         'unit': datasets if units is None else datasets.map(units),
     })
+    # Add extra columns, if any
     if extra is not None:
         for name, key in extra.items():
             out[name] = df[key].values
+    # Drop runs without response, and return
     return out.dropna(subset=['y']).reset_index(drop=True)
 
 
@@ -6601,23 +6692,29 @@ def get_matched_dose_pairs(d):
     :return: (dataset, PRF, level)-indexed dataframe with responses of low-DC and high-DC
         conditions, their difference (low DC - high DC), and the log2 pressure ratio
     '''
+    # Pivot responses and log pressures so that each row is a (dataset, PRF, level) pair,
+    # with one column per duty cycle
     piv = d.pivot_table(index=['group', 'PRF', 'level'], columns='DC', values=['y', 'log2P'])
+    # Check that each pair contains exactly two duty cycles
     dcs = sorted(piv['y'].columns)
     if len(dcs) != 2:
         raise ValueError(f'expected 2 duty cycles per matched-dose pair, found {dcs}')
     lo, hi = dcs
+    # Extract responses of low-DC (high P) and high-DC (low P) conditions, and log2 pressure 
+    # ratio, keeping only complete pairs
     pairs = pd.DataFrame({
         'y_lowDC': piv[('y', lo)],
         'y_highDC': piv[('y', hi)],
         'dlog2P': piv[('log2P', lo)] - piv[('log2P', hi)],
     }).dropna()
+    # Compute response difference within each pair (low DC - high DC)
     pairs['diff'] = pairs['y_lowDC'] - pairs['y_highDC']
     pairs.index.names = [Label.DATASET, Label.PRF, 'level']
     pairs.attrs['DCs'] = (lo, hi)
     return pairs
 
 
-def fit_matched_dose_model(d, covariates=('runid',), lrt=False):
+def fit_matched_dose_model(d, covariates=MATCHED_DOSE_COVARIATES, lrt=False):
     '''
     Fit mixed models (random intercept per dataset) to matched-dose data, and derive:
         - n: equivalent dose exponent (n = 2 + c / b)
@@ -6635,12 +6732,18 @@ def fit_matched_dose_model(d, covariates=('runid',), lrt=False):
     :return: series of estimates
     '''
     import statsmodels.formula.api as smf
+    # Formula string for additional covariates
     cov = ''.join(f' + {c}' for c in covariates)
+    # Fit mixed model with I_SPTA, pressure and PRF slopes (random intercept per dataset)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         m = smf.mixedlm(f'y ~ log2I + log2P + log10PRF{cov}', d, groups=d['group']).fit(reml=False)
+    # Extract I_SPTA (b), pressure at fixed I_SPTA (c) and PRF (s) slopes
     b, c, s = m.params['log2I'], m.params['log2P'], m.params['log10PRF']
+    # Number of PRF decades spanned by the data
     prf_decades = np.log10(d['PRF'].max() / d['PRF'].min())
+    # Derive dose exponent (n = 2 + c / b) and PRF effect expressed as equivalent I_SPTA 
+    # fold-change (I_SPTA factor producing the same response change as the full PRF range)
     out = {
         'n': 2 + c / b,
         'b (per I_SPTA doubling)': b,
@@ -6651,9 +6754,12 @@ def fit_matched_dose_model(d, covariates=('runid',), lrt=False):
         'PRF slope p-value': m.pvalues['log10PRF'],
         'PRF equiv. I_SPTA factor': 2 ** (s * prf_decades / b),
     }
+    # Add covariate coefficients and p-values
     for cv in covariates:
         out[f'{cv} coef'] = m.params[cv]
         out[f'{cv} p-value'] = m.pvalues[cv]
+    # Optionally, test categorical PRF effects (main + interaction with dose level) by 
+    # likelihood ratio between models with and without PRF terms
     if lrt:
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
@@ -6665,7 +6771,7 @@ def fit_matched_dose_model(d, covariates=('runid',), lrt=False):
     return pd.Series(out)
 
 
-def fit_matched_dose_model_by_level(d, covariates=('runid',), lrt=False):
+def fit_matched_dose_model_by_level(d, covariates=MATCHED_DOSE_COVARIATES, lrt=False):
     '''
     Fit matched-dose mixed models (random intercept per dataset) with level-specific pressure 
     and PRF slopes, to test whether the dose exponent and PRF dependence differ between 
@@ -6686,7 +6792,9 @@ def fit_matched_dose_model_by_level(d, covariates=('runid',), lrt=False):
     :return: series of estimates
     '''
     import statsmodels.formula.api as smf
+    # Formula string for additional covariates
     cov = ''.join(f' + {c}' for c in covariates)
+    # Add level indicator columns (is0, is1, ...), used to build level-specific slopes
     levels = np.sort(d['level'].unique())
     d = d.copy()
     for i, lvl in enumerate(levels):
@@ -6695,14 +6803,18 @@ def fit_matched_dose_model_by_level(d, covariates=('runid',), lrt=False):
     pterms = ' + '.join(f'is{i}:log2P + is{i}:log10PRF' for i in range(len(levels)))
     # Reference parameterization: common slopes + level differences (w.r.t. lowest level)
     iterms = ''.join(f' + is{i}:log2P + is{i}:log10PRF' for i in range(1, len(levels)))
+    # Fit common-slope model (for I_SPTA slope), cell-means model (for level-specific slopes),
+    # and reference model (for tests of level differences)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         m0 = smf.mixedlm(f'y ~ log2I + log2P + log10PRF{cov}', d, groups=d['group']).fit(reml=False)
         m = smf.mixedlm(f'y ~ log2I + {pterms}{cov}', d, groups=d['group']).fit(reml=False)
         mi = smf.mixedlm(f'y ~ log2I + log2P + log10PRF{iterms}{cov}', d, groups=d['group']).fit(reml=False)
+    # I_SPTA slope from common-slope model, and number of PRF decades spanned by the data
     b = m0.params['log2I']
     prf_decades = np.log10(d['PRF'].max() / d['PRF'].min())
     out = {'b (per I_SPTA doubling)': b}
+    # Derive level-specific pressure slope, dose exponent, PRF slope and PRF effect
     for i, lvl in enumerate(levels):
         key = f'{lvl:g} W/cm2'
         c, s = m.params[f'is{i}:log2P'], m.params[f'is{i}:log10PRF']
@@ -6711,10 +6823,12 @@ def fit_matched_dose_model_by_level(d, covariates=('runid',), lrt=False):
         out[f'PRF slope [{key}]'] = s
         out[f'PRF slope p-value [{key}]'] = m.pvalues[f'is{i}:log10PRF']
         out[f'PRF equiv. I_SPTA factor [{key}]'] = 2 ** (s * prf_decades / b)
+    # Extract p-values of level differences in pressure and PRF slopes (interaction terms)
     for i in range(1, len(levels)):
         key = f'{levels[i]:g} vs {levels[0]:g} W/cm2'
         out[f'c difference p-value [{key}]'] = mi.pvalues[f'is{i}:log2P']
         out[f'PRF slope difference p-value [{key}]'] = mi.pvalues[f'is{i}:log10PRF']
+    # Optionally, test categorical PRF effects within each level by likelihood ratio
     if lrt:
         for lvl in levels:
             dl = d[d['level'] == lvl]
@@ -6728,8 +6842,8 @@ def fit_matched_dose_model_by_level(d, covariates=('runid',), lrt=False):
     return pd.Series(out)
 
 
-def bootstrap_matched_dose_model(d, nboot=1000, loo=True, seed=0, exclude_prfs=None, 
-                                 covariates=('runid',), fitfunc=None):
+def bootstrap_matched_dose_model(d, nboot=DOSE_NBOOT, loo=True, seed=0, exclude_prfs=None, 
+                                 covariates=MATCHED_DOSE_COVARIATES, fitfunc=None):
     '''
     Bootstrap matched-dose model estimates by resampling units (column "unit" of the frame, 
     e.g. datasets or mice) with replacement. Resampled copies of a unit are relabeled so 
@@ -6744,17 +6858,23 @@ def bootstrap_matched_dose_model(d, nboot=1000, loo=True, seed=0, exclude_prfs=N
     :return: dataframe of estimates, indexed by (sample type, sample ID), with sample type 
         in ("observed", "boot", "loo")
     '''
+    # Default fit function
     if fitfunc is None:
         fitfunc = fit_matched_dose_model
+    # Exclude specified PRFs, if any
     if exclude_prfs is not None:
         d = d[~d['PRF'].isin(as_iterable(exclude_prfs))].reset_index(drop=True)
+    # Split frame by resampling unit
     uunits = d['unit'].unique()
     byunit = {u: d[d['unit'] == u] for u in uunits}
     rng = np.random.default_rng(seed)
     logger.info(
         f'fitting matched-dose model on {nboot} bootstrap draws over {uunits.size} units'
         f'{" + leave-one-out" if loo else ""}...')
+    # Fit model on observed data (with likelihood ratio tests)
     results = {('observed', 0): fitfunc(d, covariates=covariates, lrt=True)}
+    # Fit model on bootstrap draws: sample units with replacement, and relabel resampled 
+    # copies as distinct random-effect groups
     for ib in tqdm(range(nboot)):
         draw = rng.choice(uunits, uunits.size, replace=True)
         db = pd.concat([
@@ -6763,10 +6883,13 @@ def bootstrap_matched_dose_model(d, nboot=1000, loo=True, seed=0, exclude_prfs=N
         try:
             results[('boot', ib)] = fitfunc(db, covariates=covariates)
         except (ValueError, np.linalg.LinAlgError):
+            # Skip draws for which the fit fails
             pass
+    # Fit model on leave-one-unit-out samples
     if loo:
         for u in uunits:
             results[('loo', u)] = fitfunc(d[d['unit'] != u], covariates=covariates)
+    # Assemble results into (sample type, sample ID)-indexed dataframe, and return
     res = pd.DataFrame(results).T
     res.index.names = ['sample', 'sample ID']
     return res

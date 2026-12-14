@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-13 11:13:26
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-12-07 11:14:37
+# @Last Modified time: 2026-12-12 22:44:07
 
 ''' Collection of constants used throughout the code base. '''
 
@@ -343,6 +343,19 @@ MAX_DAQ_REL_DEV = .01  # maximum allowed relative deviation from reference value
 
 ####################################### INTRA-FRAME & AO EFFECT ANALYSIS ######################################
 MIN_NSAMPLES_PER_AO_PULSE = 8  # minimum numer of samples per stimulation pulse
+DEFAULT_STIM_TRIG_DELAY = 9e-3  # Default stimulus trigger delay in seconds (inferred from data)
+BRUKER26_STIM_TRIG_DELAY = 0.  # stimulus trigger delay for 2026 aqcuisitions (in seconds)
+DATASET_STIM_TRIG_DELAY = {  # Dataset-specific variations in stimulus trigger delay (inferred from data) 
+    '20191112_mouse12_region1': 0.,   # main line3 
+    '20191112_mouse12_region2_layer5': 0.,  # main line3
+    '20190516_mouse8_region2': 18e-3,   # main sst
+}
+def get_stim_trig_delay(mouseline, dataset_ID):
+    if mouseline == 'theo_line3':
+        return BRUKER26_STIM_TRIG_DELAY
+    return DATASET_STIM_TRIG_DELAY.get(dataset_ID, DEFAULT_STIM_TRIG_DELAY)
+
+MAX_TEMPLATE_MATCHING_SHIFT = 5e-3  # Maximum signal shift allowed during template matching (in s) 
 
 ####################################### PRE-PROCESSING ######################################
 
@@ -352,7 +365,6 @@ IREF_FRAMES_BERGAMO = slice(-200, None)  # index range of reference frames for d
 NEXPS_DECAY_DETREND = 2  # number of exponentials for initial decay detrending on corrupted Bergamo acquisitions
 NSAMPLES_DECAY_DETREND = 200  # number of samples for initial decay detrending on corrupted Bergamo acquisitions
 DECAY_FIT_MAX_REL_RMSE = 1.2 # max relative RMSE allowed during stack decay detrending process
-
 QREF_BASELINE = 'q0.1'  # reference quantile code for traces baseline extraction
 
 # Substitution maps
@@ -448,21 +460,6 @@ STIM_ONSET_DICT = {
     'default': 2.81,  # s
 }
 
-DEFAULT_STIM_TRIG_DELAY = 9e-3  # Default stimulus trigger delay in seconds (inferred from data)
-BRUKER26_STIM_TRIG_DELAY = 0.  # stimulus trigger delay for 2026 aqcuisitions (in seconds)
-DATASET_STIM_TRIG_DELAY = {  # Dataset-specific variations in stimulus trigger delay (inferred from data) 
-    '20191112_mouse12_region1': 0.,   # main line3 
-    '20191112_mouse12_region2_layer5': 0.,  # main line3
-    '20190516_mouse8_region2': 18e-3,   # main sst
-}
-def get_stim_trig_delay(mouseline, dataset_ID):
-    if mouseline == 'theo_line3':
-        return BRUKER26_STIM_TRIG_DELAY
-    return DATASET_STIM_TRIG_DELAY.get(dataset_ID, DEFAULT_STIM_TRIG_DELAY)
-
-MAX_TEMPLATE_MATCHING_SHIFT = 5e-3  # Maximum signal shift allowed during template matching (in s) 
-
-
 def get_stim_onset_time(line):
     ''' Get stimulation onset time for a given line '''
     if isinstance(line, str) and line.startswith('cre'):
@@ -487,6 +484,39 @@ OFFSET_MIN_PROP_POS = 0.33  # minimum proportion of positive responses in "best"
 
 # Baseline fluorescence
 MAX_F0_REL_DEV = .5  # max relative deviation of baseline fluorescence from its mean allowed during experiment
+
+###################################### DOSE ANALYSIS ######################################
+
+# Equivalent exponent n of the normalized dose (P / Pref)^n * DC for each candidate metric
+DOSE_EXPONENTS = {
+    Label.PSPTA: 1.,    # P * DC
+    Label.PSPTRMS: 2.,  # P * sqrt(DC) = (P^2 * DC)^1/2
+    Label.ISPTA: 2.,    # P^2 * DC
+    Label.ISPTRMS: 4.,  # P^2 * sqrt(DC) = (P^4 * DC)^1/2
+}
+
+# Default candidate metrics, predictor kinds and alignment error definitions
+DOSE_METRICS = (Label.PSPTA, Label.ISPTA, Label.ISPTRMS)
+DOSE_PREDICTORS = ('fit', 'hill_decay', 'pchip', 'linear')
+DOSE_NONPARAM_PREDICTORS = ('pchip', 'linear')
+DOSE_ERRORS = ('sem', 'sem_noshared', 'rmse_rel')
+DOSE_NGRID = np.round(np.arange(.5, 6.01, .1), 2)
+DOSE_BIAS_SUBSETS = ('supra', 'noshared')
+DOSE_BIAS_PMIN = .4  # minimal pressure of P sweep points in supra-threshold bias subset (MPa)
+
+# Joint dose model fits
+DOSE_JOINT_MODEL = 'hill_decay'  # fit function of joint dose model
+DOSE_JOINT_N_BOUNDS = (.25, 8.)  # bounds on equivalent exponent n when fitted
+DOSE_JOINT_N0S = (1., 2., 4.)  # initial guesses of n (multi-start)
+DOSE_JOINT_K_QUANTILES = (.25, .5, .75)  # dose quantiles used as initial half-activation doses (multi-start)
+DOSE_SEM_FLOOR_REL = .1  # SEM floor, as fraction of median SEM (avoids exploding weights)
+
+# Resampling and confidence intervals
+DOSE_NBOOT = 1000  # default number of bootstrap draws
+DOSE_CI = .95  # confidence level of bootstrap percentile intervals
+
+# Matched-dose (matched I_SPTA) analysis
+MATCHED_DOSE_COVARIATES = ('runid',)  # default mixed model covariates (run ID = position in experiment)
 
 ###################################### PARSING ######################################
 
