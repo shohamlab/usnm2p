@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-11 15:53:03
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-10-08 15:20:40
+# @Last Modified time: 2026-12-16 15:07:11
 
 ''' Collection of generic utilities. '''
 
@@ -751,6 +751,18 @@ def compute_radiation_force(f, I, c=C_BRAIN, **kwargs):
     return 2 * alpha * (I * M2_TO_CM2) / c  # (1/m) * (W/m2) / (m/s) = W*s/m4 = N/m3
 
 
+
+def compute_specific_heat_capacity_per_unit_volume(C, rho):
+    '''
+    Compute the specific heat capacity per unit volume.
+
+    :param C: specific heat capacity per unit mass (J/kg/°C)
+    :param rho: medium density (kg/m3)
+    :return: specific heat capacity per unit volume (J/m3/°C)
+    '''
+    return C * rho / 1e6  # J/cm3/°C
+
+
 def compute_heat_generation_rate(f, I, rho=RHO_BRAIN, C=CS_BRAIN, **kwargs):
     '''
     Compute rate of local heat generation for a specific acoustic
@@ -766,7 +778,7 @@ def compute_heat_generation_rate(f, I, rho=RHO_BRAIN, C=CS_BRAIN, **kwargs):
     # Compute attenuation coefficient at given frequency
     alpha = compute_attenuation_coefficient(f, **kwargs)  * 1e-2  # Np/cm
     # Compute specific heat capacity per unit volume
-    Cv = C * rho / 1e6  # J/cm3/°C
+    Cv = compute_specific_heat_capacity_per_unit_volume(C, rho)
     # Compute heat generation rate
     return 2 * alpha * I / Cv  # Np*°C*W/J = Np*°C/s = °C/s
 
