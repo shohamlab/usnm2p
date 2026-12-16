@@ -7446,7 +7446,10 @@ def plot_dose_bias_profile(res, methods=('fit|supra', 'pchip|supra'), ax=None, t
     if ylim is not None:
         ax.set_ylim(*ylim)
     ax.set_xlabel('equivalent exponent n', fontsize=fs)
-    ax.set_ylabel('mean signed residual (SEM units)', fontsize=fs)
+    # Residual units: SEM, or fraction of DC sweep response range for "_unw" methods
+    unw = all(m.endswith('_unw') for m in methods)
+    ylabel = 'mean signed residual\n(fraction of DC response range)' if unw else 'mean signed residual (SEM units)'
+    ax.set_ylabel(ylabel, fontsize=fs)
     ax.legend(frameon=False, fontsize=fs - 3, loc='upper left')
     _add_dose_exponent_refs(ax, metrics=metrics, fs=fs - 2)
     if title is not None:
