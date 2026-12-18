@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2024-08-15 17:32:10
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2025-10-08 16:02:09
+# @Last Modified time: 2026-12-18 13:26:55
 import numpy as np
 
 class FrameIndexer:
@@ -150,7 +150,7 @@ class FrameIndexer:
         '''
         Transform indexes vector into time vector
         
-        :param idx: indexes to transform
+        :param idx: index(es) to transform
         :param dt: time step (s)
         :return: stimulus-aligned time vector as numpy array
         '''
@@ -158,12 +158,11 @@ class FrameIndexer:
             raise ValueError('npertrial must be set to integer > 0 to get time vector')
         if dt <= 0:
             raise ValueError('dt must be > 0')
-        if not isinstance(idx, np.ndarray):
-            raise TypeError('idx must be a numpy array')
-        if idx.ndim != 1:
-            raise ValueError('idx must be a 1D numpy array')
-        if not np.issubdtype(idx.dtype, np.integer):
-            raise TypeError('idx must be an array of integers')
+        if not isinstance(idx, (int, np.integer, float, np.float32, np.ndarray)):
+            raise TypeError('idx must be a scalar or numpy array')
+        if isinstance(idx, np.ndarray):
+            if idx.ndim > 1:
+                raise ValueError('array-type idx must be 1D')
         return (idx - self.iref) * dt
     
     def resample(self, factor):

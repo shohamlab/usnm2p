@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2021-10-15 10:13:54
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-12-14 10:12:58
+# @Last Modified time: 2026-12-18 13:27:13
 
 ''' Collection of utilities to process fluorescence signals outputed by suite2p. '''
 
@@ -1344,6 +1344,80 @@ def find_max(s, n_neighbors=0):
         w = 2 * n_neighbors + 1
         x = np.convolve(x, np.ones(w), 'valid') / w
     return x.max()
+
+
+def get_baseline_subtracted_dataset_traces(data, ykey, cond, fidx):
+    ''' 
+    Compute baseline-subtracted average trace for each dataset (rows: datasets, columns: frames)
+    
+    :param data: DataFrame containing the data to process
+    :param ykey: str, the column name of the variable to extract
+    :param cond: boolean Series, condition to filter the data
+    :param fidx: FrameIndex object, used to identify pre-stimulus frames for baseline computation
+    :return: DataFrame, the baseline-subtracted average trace for each dataset
+    '''
+    # Compute average ykey trace for each dataset over subset of conditions defined by cond
+    traces = (
+        data.loc[cond, ykey]
+        .groupby([Label.DATASET, Label.FRAME])
+        .mean()
+        .unstack(Label.FRAME)
+    )
+
+    # Compute baseline (mean of pre-stimulus window) for each dataset
+    baselines = traces[fidx.get_window_idxs('pre')].mean(axis=1)
+
+    # Subtract baseline from each dataset's trace, and return
+    return traces.sub(baselines, axis=0)
+
+
+def get_timing_features(traces, fidx, fps):
+    ''' 
+    Extract timing features of the dataset-averaged trace
+    
+    :param traces: baseline-subtracted average traces per dataset
+    :param fidx: frame index object
+    :param fps: sampling frequency (frames per second)
+    :return: dictionary of timing features
+    '''
+    # Compute average trace across datasets
+    y = traces.mean(axis=0)
+    
+    # Extract response window trace
+    win_iframes = fidx.get_window_idxs('post')
+    ywin = y.loc[win_iframes]
+    
+    # Find peak of response window
+    ipeak = ywin.idxmax()
+    tpeak = fidx.index_to_time(ipeak, 1 / fps)
+    ypeak = ywin.loc[ipeak]
+    
+    # Half-max rise time: first crossing of 50% of peak after stim frame, linearly interpolated
+    t50 = np.nan
+    if ypeak > 0:
+        ypost = y.loc[fidx.iref:ipeak]
+        iabove = np.where(ypost.values >= 0.5 * ypeak)[0]
+        if iabove.size > 0 and iabove[0] > 0:
+            k = iabove[0]
+            y0, y1 = ypost.values[k - 1], ypost.values[k]
+            i50 = ypost.index[k - 1] + (0.5 * ypeak - y0) / (y1 - y0)
+            t50 = fidx.index_to_time(i50, 1 / fps)
+
+    # Compute early response (i.e. trace value at frame following stim frame)
+    early = y.loc[fidx.iref + 1]
+
+    # Compute mean of response window
+    wmean = ywin.mean()
+
+    return {
+        'tpeak (s)': tpeak,
+        't50 (s)': t50,
+        'early (frame +1)': early,
+        'window mean': wmean,
+        'window peak': ypeak,
+        'early / window mean': early / wmean,
+        'early / window peak': early / ypeak,
+    }
 
 
 def is_bounded(x, lb, ub):

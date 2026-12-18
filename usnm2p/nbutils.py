@@ -2,7 +2,7 @@
 # @Author: Theo Lemaire
 # @Date:   2022-01-06 11:17:50
 # @Last Modified by:   Theo Lemaire
-# @Last Modified time: 2026-08-19 16:27:36
+# @Last Modified time: 2026-12-18 13:26:23
 
 ''' Notebook running utilities '''
 
@@ -80,6 +80,8 @@ def get_notebook_parser(input_nb, analysis=True, line=False, date=False, mouse=F
         parser.add_argument(
             '--inspect-AO', default=False, action='store_true', help='Inspect AO effect in sonication frame, stop afterwards')
         parser.add_argument(
+            '--inspect-resp-variability', default=False, action='store_true', help='Inspect response variability across cells, trials & states')
+        parser.add_argument(
             '-c', '--global_correction', type=none_or_str, default='line', nargs='+',
             help='Global correction method')
         parser.add_argument(
@@ -133,6 +135,7 @@ def parse_notebook_exec_args(args):
         'slack_notify',
         'inspect',
         'inspect_AO',
+        'inspect_resp_variability',
         'global_correction',
         'kalman_gain',
         'alpha',
